@@ -1,14 +1,17 @@
 import { app } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { ProviderConfig, AIProviderId } from '../../shared/types';
+import type { ProviderConfig } from '../../shared/types';
+import { DEFAULT_LOCAL_BACKEND_CONFIG, validateLocalBackendConfig } from './localBackend';
 
 const DEFAULT_CONFIG: ProviderConfig = {
   primaryProvider: 'gemini',
   backupProvider: 'groq',
   autoFailover: true,
+  allowLocalToCloudFallback: false,
   geminiModel: 'gemini-3.8-flash',
   groqModel: 'llama-3.3-70b-versatile',
+  local: { ...DEFAULT_LOCAL_BACKEND_CONFIG },
 };
 
 class AIConfigService {
@@ -44,7 +47,13 @@ class AIConfigService {
     if (!this.configLoaded) {
       this.loadConfig();
     }
-    return { ...this.config };
+    return {
+      ...this.config,
+      local: {
+        ...DEFAULT_LOCAL_BACKEND_CONFIG,
+        ...(this.config.local || {}),
+      },
+    };
   }
 
   public loadConfig(): void {
@@ -53,9 +62,15 @@ class AIConfigService {
       if (fs.existsSync(configPath)) {
         const raw = fs.readFileSync(configPath, 'utf-8');
         const parsed = JSON.parse(raw);
+        const mergedLocal = {
+          ...DEFAULT_LOCAL_BACKEND_CONFIG,
+          ...(parsed?.local && typeof parsed.local === 'object' ? parsed.local : {}),
+        };
+        const localValidation = validateLocalBackendConfig(mergedLocal);
         this.config = {
           ...DEFAULT_CONFIG,
           ...parsed,
+          local: localValidation.valid ? mergedLocal : { ...DEFAULT_LOCAL_BACKEND_CONFIG, enabled: false },
         };
       }
     } catch (err: any) {
@@ -65,9 +80,26 @@ class AIConfigService {
   }
 
   public updateConfig(partial: Partial<ProviderConfig>): ProviderConfig {
+    const current = this.getConfig();
+    const mergedLocal = partial.local
+      ? {
+          ...DEFAULT_LOCAL_BACKEND_CONFIG,
+          ...(current.local || {}),
+          ...partial.local,
+        }
+      : current.local;
+
+    if (mergedLocal) {
+      const validation = validateLocalBackendConfig(mergedLocal);
+      if (!validation.valid) {
+        throw new Error(`Invalid local backend configuration: ${validation.errors.join(' ')}`);
+      }
+    }
+
     this.config = {
-      ...this.getConfig(),
+      ...current,
       ...partial,
+      local: mergedLocal,
     };
 
     try {
@@ -77,7 +109,7 @@ class AIConfigService {
       console.error('Failed to save ai-config.json:', err.message);
     }
 
-    return { ...this.config };
+    return this.getConfig();
   }
 }
 

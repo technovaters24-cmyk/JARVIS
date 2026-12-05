@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { systemService } from './systemService';
 import { aiProviderManager } from './aiProviderManager';
+import { JsonMemoryStore, type IMemoryStore } from './memory';
 import type { ConversationTurn } from './providers/types';
 import type { ChatMessage } from '../../shared/types';
 
@@ -10,6 +11,15 @@ class ChatService {
   private history: ConversationTurn[] = [];
   private savedMessages: ChatMessage[] = [];
   private loaded = false;
+  private memoryStore: IMemoryStore | null = null;
+
+  public getMemoryStore(): IMemoryStore {
+    if (!this.memoryStore) {
+      const dir = path.dirname(this.getHistoryFilePath());
+      this.memoryStore = new JsonMemoryStore({ baseDir: dir });
+    }
+    return this.memoryStore;
+  }
 
   private getHistoryFilePath(): string {
     let userDataDir = '';
@@ -183,6 +193,8 @@ class ChatService {
         modelUsed: aiResult.modelUsed,
         failoverOccurred: aiResult.failoverOccurred,
         primaryError: aiResult.primaryError,
+        routingReason: aiResult.routingReason,
+        attemptedProviders: aiResult.attemptedProviders,
       },
     };
 

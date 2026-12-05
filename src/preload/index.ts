@@ -9,6 +9,8 @@ import type {
   SetKeyResult,
   TestProviderResult,
   AIProviderId,
+  CloudProviderId,
+  LocalBackendHealth,
 } from '../shared/types';
 
 // Inlined IPC channel constants for strict sandboxed preload compatibility
@@ -33,6 +35,7 @@ const IPC = {
   AI_SET_KEY: 'jarvis:ai:set-key',
   AI_DELETE_KEY: 'jarvis:ai:delete-key',
   AI_TEST_PROVIDER: 'jarvis:ai:test-provider',
+  LOCAL_HEALTH: 'jarvis:local:health',
 } as const;
 
 const api: JarvisAPI = {
@@ -84,14 +87,17 @@ const api: JarvisAPI = {
   setAIConfig: async (config: Partial<ProviderConfig>): Promise<ProviderConfig> => {
     return await ipcRenderer.invoke(IPC.AI_SET_CONFIG, config);
   },
-  setApiKey: async (provider: AIProviderId, key: string): Promise<SetKeyResult> => {
+  setApiKey: async (provider: CloudProviderId, key: string): Promise<SetKeyResult> => {
     return await ipcRenderer.invoke(IPC.AI_SET_KEY, provider, key);
   },
-  deleteApiKey: async (provider: AIProviderId): Promise<boolean> => {
+  deleteApiKey: async (provider: CloudProviderId): Promise<boolean> => {
     return await ipcRenderer.invoke(IPC.AI_DELETE_KEY, provider);
   },
   testProvider: async (provider: AIProviderId): Promise<TestProviderResult> => {
     return await ipcRenderer.invoke(IPC.AI_TEST_PROVIDER, provider);
+  },
+  checkLocalBackendHealth: async (): Promise<LocalBackendHealth> => {
+    return await ipcRenderer.invoke(IPC.LOCAL_HEALTH);
   },
 };
 

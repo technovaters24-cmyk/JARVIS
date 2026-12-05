@@ -1,7 +1,7 @@
 import { app, safeStorage } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { AIProviderId, SetKeyResult as SaveKeyResult } from '../../shared/types';
+import type { CloudProviderId, SetKeyResult as SaveKeyResult } from '../../shared/types';
 
 export interface StorageStatus {
   hasKey: boolean;
@@ -14,11 +14,11 @@ export { SaveKeyResult };
 
 interface VaultPayload {
   version: number;
-  credentials: Partial<Record<AIProviderId, string>>;
+  credentials: Partial<Record<CloudProviderId, string>>;
 }
 
 class CredentialStorageService {
-  private inMemoryKeys: Partial<Record<AIProviderId, string>> = {};
+  private inMemoryKeys: Partial<Record<CloudProviderId, string>> = {};
 
   public getVaultPath(): string {
     let userDataDir = '';
@@ -63,7 +63,7 @@ class CredentialStorageService {
    * Internal reader: Decrypts vault file and returns the credentials dictionary.
    * Seamlessly handles automatic migration from legacy single-string format.
    */
-  private readVault(): Partial<Record<AIProviderId, string>> {
+  private readVault(): Partial<Record<CloudProviderId, string>> {
     try {
       const vaultPath = this.getVaultPath();
       if (!fs.existsSync(vaultPath)) {
@@ -98,7 +98,7 @@ class CredentialStorageService {
       }
 
       // Legacy string migration
-      const migrated: Partial<Record<AIProviderId, string>> = { gemini: trimmed };
+      const migrated: Partial<Record<CloudProviderId, string>> = { gemini: trimmed };
       this.writeVault(migrated);
       return migrated;
     } catch (err: any) {
@@ -110,7 +110,7 @@ class CredentialStorageService {
   /**
    * Internal writer: Encrypts the entire credentials dictionary with safeStorage DPAPI
    */
-  private writeVault(credentials: Partial<Record<AIProviderId, string>>): boolean {
+  private writeVault(credentials: Partial<Record<CloudProviderId, string>>): boolean {
     if (!this.isEncryptionAvailable()) {
       return false;
     }
@@ -130,7 +130,10 @@ class CredentialStorageService {
   /**
    * Retrieves the active API key for a specified provider (defaults to 'gemini')
    */
-  public getApiKey(provider: AIProviderId = 'gemini'): string | null {
+  public getApiKey(provider: CloudProviderId = 'gemini'): string | null {
+    if (provider !== 'gemini' && provider !== 'groq') {
+      return null;
+    }
     if (this.inMemoryKeys[provider]) {
       return this.inMemoryKeys[provider] || null;
     }
@@ -149,7 +152,10 @@ class CredentialStorageService {
    * Encrypts and saves the API key for a specified provider using safeStorage DPAPI.
    * Strictly avoids storing plaintext credentials on disk.
    */
-  public saveApiKey(provider: AIProviderId, apiKey: string): SaveKeyResult {
+  public saveApiKey(provider: CloudProviderId, apiKey: string): SaveKeyResult {
+    if (provider !== 'gemini' && provider !== 'groq') {
+      return { success: false, error: `Provider '${String(provider)}' does not use cloud DPAPI credentials.` };
+    }
     const cleanKey = apiKey.trim();
     if (!cleanKey) {
       return { success: false, error: 'API key cannot be empty or whitespace.' };
@@ -184,14 +190,17 @@ class CredentialStorageService {
   /**
    * Purges the stored encrypted credential for a specified provider
    */
-  public deleteApiKey(provider: AIProviderId = 'gemini'): boolean {
+  public deleteApiKey(provider: CloudProviderId = 'gemini'): boolean {
+    if (provider !== 'gemini' && provider !== 'groq') {
+      return false;
+    }
     delete this.inMemoryKeys[provider];
 
     try {
       const allKeys = this.readVault();
       delete allKeys[provider];
 
-      const remainingKeys = Object.keys(allKeys).filter((k) => !!allKeys[k as AIProviderId]);
+      const remainingKeys = Object.keys(allKeys).filter((k) => !!allKeys[k as CloudProviderId]);
 
       if (remainingKeys.length === 0) {
         // No credentials remain, delete the vault file
@@ -213,7 +222,7 @@ class CredentialStorageService {
   /**
    * Reports storage status for a specific provider without revealing the key
    */
-  public getStorageStatus(provider: AIProviderId = 'gemini'): StorageStatus {
+  public getStorageStatus(provider: CloudProviderId = 'gemini'): StorageStatus {
     const key = this.getApiKey(provider);
     let hasVaultFile = false;
 

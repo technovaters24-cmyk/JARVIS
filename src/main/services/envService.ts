@@ -54,7 +54,7 @@ class EnvService {
     }
   }
 
-  public getApiKey(provider: import('../../shared/types').AIProviderId = 'gemini'): string | null {
+  public getApiKey(provider: import('../../shared/types').CloudProviderId = 'gemini'): string | null {
     return credentialStorageService.getApiKey(provider);
   }
 
@@ -62,11 +62,11 @@ class EnvService {
     return process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
   }
 
-  public setApiKey(provider: import('../../shared/types').AIProviderId, apiKey: string): SaveKeyResult {
+  public setApiKey(provider: import('../../shared/types').CloudProviderId, apiKey: string): SaveKeyResult {
     return credentialStorageService.saveApiKey(provider, apiKey);
   }
 
-  public deleteApiKey(provider: import('../../shared/types').AIProviderId = 'gemini'): boolean {
+  public deleteApiKey(provider: import('../../shared/types').CloudProviderId = 'gemini'): boolean {
     return credentialStorageService.deleteApiKey(provider);
   }
 }

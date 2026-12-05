@@ -16,9 +16,18 @@ import {
   Activity,
   ArrowRightLeft,
   Zap,
+  Server,
 } from 'lucide-react';
 import { soundFx } from '../common/AudioSynthesizer';
-import type { MultiAIStatus, AIProviderId, ProviderConfig, TestProviderResult } from '@shared/types';
+import type {
+  MultiAIStatus,
+  AIProviderId,
+  CloudProviderId,
+  LocalBackendHealth,
+  LocalBackendKind,
+  ProviderConfig,
+  TestProviderResult,
+} from '@shared/types';
 
 interface SettingsViewProps {
   scanlinesEnabled: boolean;
@@ -41,8 +50,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       primaryProvider: 'gemini',
       backupProvider: 'groq',
       autoFailover: true,
+      allowLocalToCloudFallback: false,
       geminiModel: 'gemini-3.8-flash',
       groqModel: 'llama-3.3-70b-versatile',
+      local: {
+        enabled: false,
+        kind: 'ollama',
+        baseUrl: 'http://127.0.0.1:11434',
+        model: 'qwen3.5:2b',
+        timeoutMs: 20000,
+      },
     },
     providers: {
       gemini: {
@@ -63,27 +80,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         isEncrypted: false,
         storageType: 'NONE',
       },
+      local: {
+        id: 'local',
+        name: 'Local AI (OpenJarvis / Ollama)',
+        model: 'qwen3.5:2b',
+        hasKey: false,
+        maskedKey: null,
+        isEncrypted: false,
+        storageType: 'NONE',
+        available: false,
+        detail: 'Disabled (Optional)',
+      },
     },
   });
 
-  const [inputKeys, setInputKeys] = useState<Record<AIProviderId, string>>({
+  const [inputKeys, setInputKeys] = useState<Record<CloudProviderId, string>>({
     gemini: '',
     groq: '',
   });
 
   const [saveStatuses, setSaveStatuses] = useState<
-    Record<AIProviderId, 'idle' | 'saving' | 'saved' | 'error'>
+    Record<CloudProviderId, 'idle' | 'saving' | 'saved' | 'error'>
   >({
     gemini: 'idle',
     groq: 'idle',
   });
 
-  const [errorMessages, setErrorMessages] = useState<Record<AIProviderId, string | null>>({
+  const [errorMessages, setErrorMessages] = useState<Record<CloudProviderId, string | null>>({
     gemini: null,
     groq: null,
   });
 
-  const [purgeStatuses, setPurgeStatuses] = useState<Record<AIProviderId, string | null>>({
+  const [purgeStatuses, setPurgeStatuses] = useState<Record<CloudProviderId, string | null>>({
     gemini: null,
     groq: null,
   });
@@ -93,7 +121,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   >({
     gemini: { testing: false },
     groq: { testing: false },
+    local: { testing: false },
   });
+
+  const [localUrlInput, setLocalUrlInput] = useState('http://127.0.0.1:11434');
+  const [localModelInput, setLocalModelInput] = useState('qwen3.5:2b');
+  const [localKindInput, setLocalKindInput] = useState<LocalBackendKind>('ollama');
+  const [localConfigError, setLocalConfigError] = useState<string | null>(null);
+  const [localHealthResult, setLocalHealthResult] = useState<{
+    checking: boolean;
+    health?: LocalBackendHealth;
+  }>({ checking: false });
 
   const fetchAIStatus = async () => {
     try {
@@ -101,6 +139,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         const status = await window.jarvisAPI.getAIStatus();
         if (status && status.providers && status.config) {
           setAiStatus(status);
+          if (status.config.local) {
+            setLocalUrlInput(status.config.local.baseUrl);
+            setLocalModelInput(status.config.local.model);
+            setLocalKindInput(status.config.local.kind);
+          }
         }
       }
     } catch (err) {
@@ -129,6 +172,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleUpdateConfig = async (partial: Partial<ProviderConfig>) => {
     soundFx.playClick();
+    setLocalConfigError(null);
     try {
       if (window.jarvisAPI?.setAIConfig) {
         const updated = await window.jarvisAPI.setAIConfig(partial);
@@ -137,12 +181,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           config: updated,
         }));
       }
-    } catch (err) {
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to update AI config.';
+      setLocalConfigError(msg);
       console.error('Failed to update AI config:', err);
     }
   };
 
-  const handleSaveKey = async (provider: AIProviderId, e: React.FormEvent) => {
+  const handleSaveLocalConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const currentLocal = aiStatus.config.local || {
+      enabled: false,
+      kind: 'ollama' as LocalBackendKind,
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'qwen3.5:2b',
+      timeoutMs: 20000,
+    };
+    await handleUpdateConfig({
+      local: {
+        ...currentLocal,
+        kind: localKindInput,
+        baseUrl: localUrlInput.trim(),
+        model: localModelInput.trim(),
+      },
+    });
+    await fetchAIStatus();
+  };
+
+  const handleCheckLocalHealth = async () => {
+    soundFx.playClick();
+    setLocalHealthResult({ checking: true });
+    try {
+      if (!window.jarvisAPI?.checkLocalBackendHealth) {
+        throw new Error('checkLocalBackendHealth IPC channel not available.');
+      }
+      const health = await window.jarvisAPI.checkLocalBackendHealth();
+      setLocalHealthResult({ checking: false, health });
+    } catch (err: any) {
+      setLocalHealthResult({
+        checking: false,
+        health: {
+          available: false,
+          kind: localKindInput,
+          baseUrl: localUrlInput,
+          latencyMs: 0,
+          models: [],
+          activeModel: localModelInput,
+          checkedAt: new Date().toISOString(),
+          errorCode: 'IPC_ERROR',
+          error: err?.message || 'Health probe failed',
+        },
+      });
+    }
+  };
+
+  const handleSaveKey = async (provider: CloudProviderId, e: React.FormEvent) => {
     e.preventDefault();
     const cleanKey = inputKeys[provider].trim();
     if (!cleanKey || saveStatuses[provider] === 'saving') return;
@@ -185,7 +278,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handlePurgeKey = async (provider: AIProviderId) => {
+  const handlePurgeKey = async (provider: CloudProviderId) => {
     soundFx.playClick();
     try {
       if (window.jarvisAPI?.deleteApiKey) {
@@ -355,6 +448,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 <option value="gemini">Google Gemini</option>
                 <option value="groq">Groq Cloud</option>
+                <option value="local">Local AI (OpenJarvis / Ollama)</option>
               </select>
             </div>
 
@@ -378,6 +472,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 <option value="groq">Groq Cloud</option>
                 <option value="gemini">Google Gemini</option>
+                <option value="local">Local AI (OpenJarvis / Ollama)</option>
                 <option value="none">None (Disabled)</option>
               </select>
             </div>
@@ -859,6 +954,202 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </span>
               )}
             </div>
+          </div>
+        </div>
+
+        {/* 3. LOCAL AI BACKEND CARD (OPTIONAL LOOPBACK / OPENJARVIS FOUNDATION) */}
+        <div
+          className="hud-panel hud-corner-cut-sm"
+          style={{
+            padding: '16px',
+            backgroundColor: 'rgba(3, 8, 16, 0.7)',
+            border: config.local?.enabled
+              ? '1px solid rgba(0, 255, 170, 0.35)'
+              : '1px solid rgba(0, 243, 255, 0.15)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '12px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Server size={16} color={config.local?.enabled ? '#00ffaa' : '#689bb3'} />
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ fontFamily: 'var(--font-orbitron)', fontSize: '12px', fontWeight: 700, color: '#e6f9ff' }}>
+                    LOCAL AI BACKEND (OPENJARVIS / OLLAMA LOOPBACK)
+                  </span>
+                  <span
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: '9px',
+                      padding: '1px 5px',
+                      borderRadius: '2px',
+                      backgroundColor: 'rgba(0, 243, 255, 0.1)',
+                      color: '#6aa3bd',
+                      border: '1px solid rgba(0, 243, 255, 0.25)',
+                    }}
+                  >
+                    OPTIONAL
+                  </span>
+                </div>
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#689bb3' }}>
+                  Restricted to 127.0.0.1 / localhost. Cloud Gemini & Groq remain primary unless changed above.
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const currentLocal = config.local || {
+                  enabled: false,
+                  kind: 'ollama' as LocalBackendKind,
+                  baseUrl: 'http://127.0.0.1:11434',
+                  model: 'qwen3.5:2b',
+                  timeoutMs: 20000,
+                };
+                handleUpdateConfig({
+                  local: { ...currentLocal, enabled: !currentLocal.enabled },
+                });
+              }}
+              style={{
+                padding: '4px 10px',
+                borderRadius: '3px',
+                backgroundColor: config.local?.enabled ? 'rgba(0, 255, 170, 0.15)' : 'rgba(80, 110, 130, 0.15)',
+                border: config.local?.enabled ? '1px solid #00ffaa' : '1px solid #506e82',
+                color: config.local?.enabled ? '#00ffaa' : '#88b0c4',
+                fontFamily: 'var(--font-mono)',
+                fontSize: '10px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              {config.local?.enabled ? 'ENABLED' : 'DISABLED'}
+            </button>
+          </div>
+
+          <form
+            onSubmit={handleSaveLocalConfig}
+            style={{ display: 'grid', gridTemplateColumns: '160px 1fr 160px auto', gap: '8px', alignItems: 'center' }}
+          >
+            <select
+              value={localKindInput}
+              onChange={(e) => setLocalKindInput(e.target.value as LocalBackendKind)}
+              style={{
+                background: 'rgba(2, 5, 10, 0.85)',
+                border: '1px solid rgba(0, 243, 255, 0.25)',
+                padding: '6px 8px',
+                borderRadius: '3px',
+                color: '#00f3ff',
+                fontFamily: 'var(--font-mono)',
+                fontSize: '11px',
+                outline: 'none',
+              }}
+            >
+              <option value="ollama">Ollama Native</option>
+              <option value="openjarvis_sidecar">OpenJarvis Sidecar</option>
+              <option value="openai_compat">OpenAI-Compat</option>
+            </select>
+
+            <input
+              type="text"
+              value={localUrlInput}
+              onChange={(e) => setLocalUrlInput(e.target.value)}
+              placeholder="http://127.0.0.1:11434"
+              style={{
+                background: 'rgba(2, 5, 10, 0.8)',
+                border: localConfigError ? '1px solid #ff2a4b' : '1px solid rgba(0, 243, 255, 0.25)',
+                padding: '6px 10px',
+                borderRadius: '3px',
+                color: '#ffffff',
+                fontFamily: 'var(--font-mono)',
+                fontSize: '11px',
+                outline: 'none',
+              }}
+            />
+
+            <input
+              type="text"
+              value={localModelInput}
+              onChange={(e) => setLocalModelInput(e.target.value)}
+              placeholder="qwen3.5:2b"
+              style={{
+                background: 'rgba(2, 5, 10, 0.8)',
+                border: '1px solid rgba(0, 243, 255, 0.25)',
+                padding: '6px 10px',
+                borderRadius: '3px',
+                color: '#ffffff',
+                fontFamily: 'var(--font-mono)',
+                fontSize: '11px',
+                outline: 'none',
+              }}
+            />
+
+            <button
+              type="submit"
+              style={{
+                padding: '6px 12px',
+                borderRadius: '3px',
+                backgroundColor: 'rgba(0, 243, 255, 0.15)',
+                border: '1px solid #00f3ff',
+                color: '#e6f9ff',
+                fontFamily: 'var(--font-orbitron)',
+                fontSize: '10px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              SAVE LOCAL
+            </button>
+          </form>
+
+          {localConfigError && (
+            <div style={{ color: '#ff6b82', fontFamily: 'var(--font-mono)', fontSize: '10px' }}>
+              {localConfigError}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <button
+              type="button"
+              onClick={handleCheckLocalHealth}
+              disabled={localHealthResult.checking}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '5px',
+                padding: '4px 10px',
+                borderRadius: '3px',
+                backgroundColor: 'rgba(0, 243, 255, 0.1)',
+                border: '1px solid rgba(0, 243, 255, 0.3)',
+                color: '#00f3ff',
+                fontFamily: 'var(--font-mono)',
+                fontSize: '10px',
+                cursor: localHealthResult.checking ? 'default' : 'pointer',
+              }}
+            >
+              {localHealthResult.checking ? (
+                <RefreshCw size={11} className="animate-spin-slow" />
+              ) : (
+                <Activity size={11} />
+              )}
+              <span>{localHealthResult.checking ? 'CHECKING...' : 'CHECK LOCAL HEALTH'}</span>
+            </button>
+
+            {localHealthResult.health && (
+              <span
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '10px',
+                  color: localHealthResult.health.available ? '#00ffaa' : '#ffaa00',
+                }}
+              >
+                {localHealthResult.health.available
+                  ? `ONLINE (${localHealthResult.health.kind}, ${localHealthResult.health.latencyMs}ms, ${localHealthResult.health.models.length} model(s))`
+                  : `${localHealthResult.health.errorCode || 'UNAVAILABLE'}: ${localHealthResult.health.error}`}
+              </span>
+            )}
           </div>
         </div>
 

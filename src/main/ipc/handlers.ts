@@ -5,7 +5,7 @@ import { chatService } from '../services/chatService';
 import { credentialStorageService } from '../services/credentialStorageService';
 import { aiProviderManager } from '../services/aiProviderManager';
 import { aiConfigService } from '../services/aiConfigService';
-import type { AIProviderId, ProviderConfig } from '../../shared/types';
+import type { AIProviderId, CloudProviderId, ProviderConfig } from '../../shared/types';
 
 export function registerIpcHandlers(mainWindow: BrowserWindow): void {
   // Window management
@@ -78,28 +78,39 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.AI_SET_KEY, (_event, providerOrKey: string, maybeKey?: string) => {
-    let provider: AIProviderId = 'gemini';
+    let provider: string = 'gemini';
     let key = '';
 
     if (maybeKey !== undefined) {
-      provider = providerOrKey as AIProviderId;
+      provider = providerOrKey;
       key = maybeKey;
     } else {
       key = providerOrKey;
     }
 
+    if (provider !== 'gemini' && provider !== 'groq') {
+      return { success: false, error: `Unsupported cloud credential provider '${provider}'.` };
+    }
     if (typeof key !== 'string') {
       return { success: false, error: 'Invalid key payload type.' };
     }
-    return credentialStorageService.saveApiKey(provider, key);
+    return credentialStorageService.saveApiKey(provider as CloudProviderId, key);
   });
 
-  ipcMain.handle(IPC_CHANNELS.AI_DELETE_KEY, (_event, provider?: AIProviderId) => {
-    return credentialStorageService.deleteApiKey(provider || 'gemini');
+  ipcMain.handle(IPC_CHANNELS.AI_DELETE_KEY, (_event, provider?: CloudProviderId) => {
+    const target = provider || 'gemini';
+    if (target !== 'gemini' && target !== 'groq') {
+      return false;
+    }
+    return credentialStorageService.deleteApiKey(target);
   });
 
   ipcMain.handle(IPC_CHANNELS.AI_TEST_PROVIDER, (_event, provider: AIProviderId) => {
     return aiProviderManager.testProvider(provider || 'gemini');
+  });
+
+  ipcMain.handle(IPC_CHANNELS.LOCAL_HEALTH, () => {
+    return aiProviderManager.checkLocalBackendHealth();
   });
 
   // Broadcast telemetry update stream every 2 seconds

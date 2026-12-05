@@ -54,6 +54,8 @@ export interface ChatMessage {
     modelUsed?: string;
     failoverOccurred?: boolean;
     primaryError?: string;
+    routingReason?: string;
+    attemptedProviders?: string[];
   };
 }
 
@@ -68,14 +70,40 @@ export interface DiagnosticResult {
   detail: string;
 }
 
-export type AIProviderId = 'gemini' | 'groq';
+export type CloudProviderId = 'gemini' | 'groq';
+export type AIProviderId = CloudProviderId | 'local';
+
+export type LocalBackendKind = 'ollama' | 'openjarvis_sidecar' | 'openai_compat';
+
+export interface LocalBackendConfig {
+  enabled: boolean;
+  kind: LocalBackendKind;
+  baseUrl: string;
+  model: string;
+  timeoutMs: number;
+  sidecarToken?: string;
+}
+
+export interface LocalBackendHealth {
+  available: boolean;
+  kind: LocalBackendKind;
+  baseUrl: string;
+  latencyMs: number;
+  models: string[];
+  activeModel: string;
+  checkedAt: string;
+  error?: string;
+  errorCode?: string;
+}
 
 export interface ProviderConfig {
   primaryProvider: AIProviderId;
   backupProvider: AIProviderId | 'none';
   autoFailover: boolean;
+  allowLocalToCloudFallback?: boolean;
   geminiModel: string;
   groqModel: string;
+  local?: LocalBackendConfig;
 }
 
 export interface ProviderStatus {
@@ -85,7 +113,9 @@ export interface ProviderStatus {
   hasKey: boolean;
   maskedKey: string | null;
   isEncrypted: boolean;
-  storageType: 'WINDOWS_DPAPI' | 'NONE';
+  storageType: 'WINDOWS_DPAPI' | 'LOOPBACK_CONFIG' | 'NONE';
+  available?: boolean;
+  detail?: string;
 }
 
 export interface MultiAIStatus {
@@ -126,9 +156,10 @@ export interface JarvisAPI {
   // AI Neural Link Status & Configuration
   getAIStatus: () => Promise<MultiAIStatus>;
   setAIConfig: (config: Partial<ProviderConfig>) => Promise<ProviderConfig>;
-  setApiKey: (provider: AIProviderId, key: string) => Promise<SetKeyResult>;
-  deleteApiKey: (provider: AIProviderId) => Promise<boolean>;
+  setApiKey: (provider: CloudProviderId, key: string) => Promise<SetKeyResult>;
+  deleteApiKey: (provider: CloudProviderId) => Promise<boolean>;
   testProvider: (provider: AIProviderId) => Promise<TestProviderResult>;
+  checkLocalBackendHealth: () => Promise<LocalBackendHealth>;
 }
 
 declare global {

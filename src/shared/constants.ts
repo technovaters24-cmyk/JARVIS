@@ -21,4 +21,5 @@ export const IPC_CHANNELS = {
   AI_SET_KEY: 'jarvis:ai:set-key',
   AI_DELETE_KEY: 'jarvis:ai:delete-key',
   AI_TEST_PROVIDER: 'jarvis:ai:test-provider',
+  LOCAL_HEALTH: 'jarvis:local:health',
 } as const;

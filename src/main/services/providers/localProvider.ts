@@ -1,0 +1,97 @@
+import type { IAIProvider, ConversationTurn, ProviderExecutionResult } from './types';
+import type { LocalBackendHealth, TestProviderResult } from '../../../shared/types';
+import type { ILocalInferenceBackend, LocalChatMessage } from '../localBackend/types';
+
+/**
+ * Adapts an ILocalInferenceBackend (Ollama / OpenJarvis sidecar / OpenAI-compat loopback runtime)
+ * to J.A.R.V.I.S.'s uniform IAIProvider interface.
+ */
+export class LocalAIProvider implements IAIProvider {
+  public readonly id = 'local' as const;
+  public readonly displayName = 'Local AI (OpenJarvis / Ollama)';
+  public readonly defaultModel = 'qwen3.5:2b';
+
+  private readonly backend: ILocalInferenceBackend;
+
+  constructor(backend: ILocalInferenceBackend) {
+    this.backend = backend;
+  }
+
+  public async checkHealth(): Promise<LocalBackendHealth> {
+    return this.backend.checkHealth();
+  }
+
+  public async generateResponse(
+    _apiKey: string,
+    model: string,
+    systemPrompt: string,
+    history: ConversationTurn[],
+    userMessage: string
+  ): Promise<ProviderExecutionResult> {
+    const messages: LocalChatMessage[] = [{ role: 'system', content: systemPrompt }];
+
+    const recentHistory = history.slice(-10);
+    for (const turn of recentHistory) {
+      messages.push({
+        role: turn.role === 'model' ? 'assistant' : 'user',
+        content: turn.text,
+      });
+    }
+    messages.push({ role: 'user', content: userMessage });
+
+    const res = await this.backend.generate({
+      messages,
+      model: model?.trim() || this.defaultModel,
+      temperature: 0.7,
+      maxTokens: 1024,
+    });
+
+    if (res.success) {
+      return {
+        success: true,
+        statusCode: 200,
+        content: res.content,
+        subsystems: ['LOCAL_INFERENCE_ENGINE', `BACKEND_${this.backend.kind.toUpperCase()}`],
+      };
+    }
+
+    const code = res.error?.code;
+    return {
+      success: false,
+      statusCode: res.error?.statusCode,
+      isTemporaryServerError: Boolean(res.error?.retryable),
+      isAuthError: code === 'AUTH_ERROR',
+      rawError: res.error?.rawError || res.error?.message,
+      content: res.content,
+      subsystems: [`LOCAL_${code || 'UNAVAILABLE'}`],
+    };
+  }
+
+  public async testConnection(_apiKey: string, model: string): Promise<TestProviderResult> {
+    const health = await this.backend.checkHealth();
+    if (!health.available) {
+      return {
+        success: false,
+        latencyMs: health.latencyMs,
+        message: health.errorCode || 'Local Backend Unavailable',
+        error: health.error || `No healthy ${health.kind} runtime at ${health.baseUrl}`,
+      };
+    }
+
+    const targetModel = model?.trim() || health.activeModel || this.defaultModel;
+    const modelListed =
+      health.models.length === 0 || health.models.some((m) => m === targetModel || m.startsWith(`${targetModel}:`));
+
+    return {
+      success: true,
+      latencyMs: health.latencyMs,
+      message: modelListed
+        ? `Loopback Healthy (${health.kind}, ${health.latencyMs}ms). Model '${targetModel}' detected.`
+        : `Loopback Healthy (${health.kind}, ${health.latencyMs}ms), but model '${targetModel}' not pulled yet (${health.models.length} models listed).`,
+    };
+  }
+}
+
+export function createLocalProvider(backend: ILocalInferenceBackend): LocalAIProvider {
+  return new LocalAIProvider(backend);
+}

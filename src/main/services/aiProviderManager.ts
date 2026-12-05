@@ -3,33 +3,44 @@ import { credentialStorageService } from './credentialStorageService';
 import { aiConfigService } from './aiConfigService';
 import { geminiProvider } from './providers/geminiProvider';
 import { groqProvider } from './providers/groqProvider';
+import { createLocalProvider } from './providers/localProvider';
+import {
+  DEFAULT_LOCAL_BACKEND_CONFIG,
+  OpenJarvisLocalBackend,
+  validateLocalBackendConfig,
+} from './localBackend';
+import { ProviderRouter, type AIResponse, type RouteOptions } from './routing/providerRouter';
 import type { IAIProvider, ConversationTurn } from './providers/types';
 import type {
   AIProviderId,
+  LocalBackendHealth,
   MultiAIStatus,
   ProviderConfig,
   ProviderStatus,
   TestProviderResult,
 } from '../../shared/types';
 
-export interface AIResponse {
-  success: boolean;
-  content: string;
-  latencyMs: number;
-  provider: AIProviderId | 'offline_heuristic';
-  providerName: string;
-  modelUsed: string;
-  failoverOccurred?: boolean;
-  primaryAttempted?: AIProviderId;
-  primaryError?: string;
-  subsystems?: string[];
-}
+export type { AIResponse, RouteOptions };
 
 class AIProviderManager {
-  private providers: Record<AIProviderId, IAIProvider> = {
+  private readonly localBackend = new OpenJarvisLocalBackend({
+    getConfig: () => aiConfigService.getConfig().local || { ...DEFAULT_LOCAL_BACKEND_CONFIG },
+  });
+
+  private readonly localProvider = createLocalProvider(this.localBackend);
+
+  private readonly providers: Record<AIProviderId, IAIProvider> = {
     gemini: geminiProvider,
     groq: groqProvider,
+    local: this.localProvider,
   };
+
+  private readonly router = new ProviderRouter({
+    providers: this.providers,
+    getConfig: () => aiConfigService.getConfig(),
+    getCloudApiKey: (id) => credentialStorageService.getApiKey(id),
+    getSystemPrompt: () => this.getSystemInstruction(),
+  });
 
   private getSystemInstruction(): string {
     const telemetry = systemService.getTelemetry();
@@ -50,20 +61,18 @@ Key directives:
   }
 
   public getProvider(id: AIProviderId): IAIProvider {
-    const p = this.providers[id];
-    if (!p) throw new Error(`Unknown AI provider '${id}'`);
-    return p;
+    return this.router.getProvider(id);
   }
 
   public getModelForProvider(id: AIProviderId, config: ProviderConfig): string {
-    if (id === 'gemini') {
-      return config.geminiModel || this.providers.gemini.defaultModel;
-    }
-    return config.groqModel || this.providers.groq.defaultModel;
+    return this.router.getModelForProvider(id, config);
   }
 
   public getStatus(): MultiAIStatus {
     const config = aiConfigService.getConfig();
+    const localCfg = config.local || DEFAULT_LOCAL_BACKEND_CONFIG;
+    const localValidation = validateLocalBackendConfig(localCfg);
+
     const providersStatus: Record<AIProviderId, ProviderStatus> = {
       gemini: {
         id: 'gemini',
@@ -77,6 +86,21 @@ Key directives:
         model: this.getModelForProvider('groq', config),
         ...credentialStorageService.getStorageStatus('groq'),
       },
+      local: {
+        id: 'local',
+        name: this.providers.local.displayName,
+        model: this.getModelForProvider('local', config),
+        hasKey: Boolean(localCfg.enabled && localValidation.valid),
+        maskedKey: localCfg.enabled ? localCfg.baseUrl : null,
+        isEncrypted: false,
+        storageType: localCfg.enabled ? 'LOOPBACK_CONFIG' : 'NONE',
+        available: localCfg.enabled && localValidation.valid,
+        detail: localCfg.enabled
+          ? localValidation.valid
+            ? `${localCfg.kind} @ ${localCfg.baseUrl}`
+            : localValidation.errors.join(' ')
+          : 'Disabled (Optional)',
+      },
     };
 
     return {
@@ -85,166 +109,26 @@ Key directives:
     };
   }
 
+  public async checkLocalBackendHealth(): Promise<LocalBackendHealth> {
+    return await this.localBackend.checkHealth();
+  }
+
   public async generateResponse(
     history: ConversationTurn[],
-    userMessage: string
+    userMessage: string,
+    options?: RouteOptions
   ): Promise<AIResponse> {
-    const startTime = performance.now();
-    const config = aiConfigService.getConfig();
-    const primaryId = config.primaryProvider || 'gemini';
-    const backupId = config.backupProvider;
-    const systemPrompt = this.getSystemInstruction();
-
-    const primaryKey = credentialStorageService.getApiKey(primaryId);
-    const backupKey = backupId && backupId !== 'none' ? credentialStorageService.getApiKey(backupId) : null;
-
-    // If primary provider has no key configured
-    if (!primaryKey) {
-      // Check if backup provider has a key and auto-failover is possible
-      if (config.autoFailover && backupKey && backupId && backupId !== 'none') {
-        const backupProvider = this.getProvider(backupId);
-        const backupModel = this.getModelForProvider(backupId, config);
-        const result = await backupProvider.generateResponse(
-          backupKey,
-          backupModel,
-          systemPrompt,
-          history,
-          userMessage
-        );
-        const latencyMs = Math.round(performance.now() - startTime);
-
-        if (result.success) {
-          return {
-            success: true,
-            content: result.content,
-            latencyMs,
-            provider: backupId,
-            providerName: backupProvider.displayName,
-            modelUsed: backupModel,
-            failoverOccurred: true,
-            primaryAttempted: primaryId,
-            primaryError: `Primary provider (${primaryId}) has no API key configured.`,
-            subsystems: ['AUTOMATIC_FAILOVER_ENGAGED', 'SECONDARY_UPLINK_ACTIVE', ...(result.subsystems || [])],
-          };
-        }
-      }
-
-      // Neither available
-      const latencyMs = Math.round(performance.now() - startTime);
-      return {
-        success: false,
-        provider: 'offline_heuristic',
-        providerName: 'Auxiliary Heuristics',
-        modelUsed: 'none',
-        content: `Sir, the primary neural brain (${this.getProvider(primaryId).displayName}) is disconnected. An active credential is required in Settings to engage full cognitive inference.\n\nStanding by on auxiliary heuristic protocols.`,
-        latencyMs,
-        subsystems: ['NEURAL_CORE_OFFLINE', 'HEURISTIC_BACKUP'],
-      };
-    }
-
-    // Step 1: Send request to primary provider
-    const primaryProvider = this.getProvider(primaryId);
-    const primaryModel = this.getModelForProvider(primaryId, config);
-
-    const primaryResult = await primaryProvider.generateResponse(
-      primaryKey,
-      primaryModel,
-      systemPrompt,
-      history,
-      userMessage
-    );
-
-    // If primary succeeds, return immediately
-    if (primaryResult.success) {
-      const latencyMs = Math.round(performance.now() - startTime);
-      return {
-        success: true,
-        content: primaryResult.content,
-        latencyMs,
-        provider: primaryId,
-        providerName: primaryProvider.displayName,
-        modelUsed: primaryModel,
-        subsystems: primaryResult.subsystems,
-      };
-    }
-
-    // Step 2: Evaluate failover condition
-    const isFailoverTrigger =
-      primaryResult.isQuotaError ||
-      primaryResult.isTemporaryServerError ||
-      primaryResult.statusCode === 429 ||
-      primaryResult.statusCode === 503 ||
-      primaryResult.statusCode === 500;
-
-    const canFailover =
-      config.autoFailover &&
-      isFailoverTrigger &&
-      backupId &&
-      backupId !== 'none' &&
-      backupKey;
-
-    if (canFailover) {
-      const backupProvider = this.getProvider(backupId);
-      const backupModel = this.getModelForProvider(backupId, config);
-
-      const backupResult = await backupProvider.generateResponse(
-        backupKey,
-        backupModel,
-        systemPrompt,
-        history,
-        userMessage
-      );
-
-      const latencyMs = Math.round(performance.now() - startTime);
-
-      if (backupResult.success) {
-        return {
-          success: true,
-          content: backupResult.content,
-          latencyMs,
-          provider: backupId,
-          providerName: backupProvider.displayName,
-          modelUsed: backupModel,
-          failoverOccurred: true,
-          primaryAttempted: primaryId,
-          primaryError: primaryResult.content,
-          subsystems: [
-            'AUTOMATIC_FAILOVER_ENGAGED',
-            `BACKUP_${backupId.toUpperCase()}_ENGAGED`,
-            ...(backupResult.subsystems || []),
-          ],
-        };
-      }
-
-      // Both failed: Return honest dual-failure error report
-      return {
-        success: false,
-        content: `Sir, both neural uplinks experienced critical connectivity issues:\n\n• Primary (${primaryProvider.displayName}): ${primaryResult.content}\n• Secondary Backup (${backupProvider.displayName}): ${backupResult.content}\n\nBoth cognitive streams have been throttled. Standing by on auxiliary host diagnostics.`,
-        latencyMs,
-        provider: primaryId,
-        providerName: primaryProvider.displayName,
-        modelUsed: primaryModel,
-        failoverOccurred: true,
-        primaryAttempted: primaryId,
-        primaryError: primaryResult.content,
-        subsystems: ['DUAL_NEURAL_SATURATION', 'TACTICAL_ALERT'],
-      };
-    }
-
-    // No failover: Return primary error directly
-    const latencyMs = Math.round(performance.now() - startTime);
-    return {
-      success: false,
-      content: primaryResult.content,
-      latencyMs,
-      provider: primaryId,
-      providerName: primaryProvider.displayName,
-      modelUsed: primaryModel,
-      subsystems: primaryResult.subsystems || ['UPLINK_ANOMALY'],
-    };
+    return await this.router.routeAndGenerate(history, userMessage, options);
   }
 
   public async testProvider(providerId: AIProviderId): Promise<TestProviderResult> {
+    const config = aiConfigService.getConfig();
+    const model = this.getModelForProvider(providerId, config);
+
+    if (providerId === 'local') {
+      return await this.providers.local.testConnection('loopback', model);
+    }
+
     const key = credentialStorageService.getApiKey(providerId);
     if (!key) {
       return {
@@ -255,8 +139,6 @@ Key directives:
       };
     }
 
-    const config = aiConfigService.getConfig();
-    const model = this.getModelForProvider(providerId, config);
     return await this.getProvider(providerId).testConnection(key, model);
   }
 }

@@ -9,6 +9,7 @@
     "build:node": "tsc -p tsconfig.node.json",
     "build:renderer": "vite build",
     "build": "npm run build:node && npm run build:renderer",
+    "test": "tsc -p tsconfig.test.json && node --test dist/test-build/tests/*.test.js",
     "start": "cross-env NODE_ENV=production electron .",
     "preview": "npm run build && cross-env NODE_ENV=production electron ."
   },
