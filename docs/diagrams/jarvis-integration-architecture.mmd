@@ -1,0 +1,44 @@
+flowchart LR
+    subgraph ElectronApp ["J.A.R.V.I.S. Desktop (Electron 35 + React 19 + TS)"]
+        subgraph Renderer ["Renderer Process (Sandboxed, contextIsolation: true)"]
+            UI["Arc Reactor HUD & Chat UI\n(App.tsx, ChatInterface.tsx, SettingsView.tsx)"]
+            AudioUI["Web Audio Synthesizer & Mic Capture\n(AudioSynthesizer.ts, BottomCommandBar.tsx)"]
+        end
+
+        Preload["Preload Bridge (contextBridge)\nwindow.jarvisAPI (preload/index.ts)"]
+
+        subgraph MainProc ["Electron Main Process (Trusted Control Plane)"]
+            IPC["Typed IPC Handlers\n(main/ipc/handlers.ts)"]
+            Vault["CredentialStorageService\n(Electron safeStorage / Windows DPAPI)"]
+            TelemetrySvc["SystemService\n(Real CPU/RAM OS Telemetry)"]
+            ChatSvc["ChatService\n(Multi-turn History & Local Directives)"]
+            AIMgr["AIProviderManager\n(Routing + Failover + Validation)"]
+            Cloud["Cloud Providers\nGeminiProvider & GroqProvider"]
+            ActionGate["Policy & Approval Gate\n(Allowlist + User Confirmation)"]
+            LocalClient["Validated Local HTTP/WS Client\n(127.0.0.1 + Ephemeral Bearer Token)"]
+        end
+    end
+
+    subgraph Sidecar ["Optional Local AI Sidecar (Python 3.11-3.13 venv)"]
+        OJServer["OpenJarvis Local Service\n(FastAPI 127.0.0.1:PORT)"]
+        MemEngine["SQLite Memory + Hybrid Retrieval\n& Fact Extraction"]
+        VoiceSvc["Modular Voice Service\n(Wake-Word + Silero VAD + Faster-Whisper + Kokoro TTS)"]
+        LocalInf["Ollama / llama.cpp\n(Local Small Models)"]
+    end
+
+    UI <-->|"Typed API"| Preload
+    AudioUI <-->|"Typed API"| Preload
+    Preload <-->|"Strict Allowlisted Channels"| IPC
+    IPC --> ChatSvc
+    IPC --> TelemetrySvc
+    IPC --> Vault
+    ChatSvc --> AIMgr
+    AIMgr --> Cloud
+    AIMgr -->|"Read keys"| Vault
+    AIMgr -->|"Local route / fallback"| LocalClient
+    IPC --> ActionGate
+    LocalClient <-->|"Loopback + Bearer Auth"| OJServer
+    OJServer --> LocalInf
+    OJServer --> MemEngine
+    OJServer --> VoiceSvc
+    ActionGate -->|"Validated OS actions only"| MainProc

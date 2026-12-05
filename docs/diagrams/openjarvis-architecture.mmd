@@ -1,0 +1,51 @@
+flowchart TD
+    User["User / CLI / SDK / HTTP API / Channel"] --> System["JarvisSystem & QueryOrchestrator\n(system/core.py, system/orchestrator.py)"]
+
+    subgraph P1 ["Primitive 1: Intelligence"]
+        Catalog["BUILTIN_MODELS & ModelRegistry\n(intelligence/model_catalog.py)"]
+        IConfig["IntelligenceConfig & HardwareInfo\n(core/config.py)"]
+    end
+
+    subgraph P2 ["Primitive 2: Engine"]
+        EngineABC["InferenceEngine ABC & EngineRegistry\n(engine/_stubs.py, engine/_discovery.py)"]
+        LocalEng["Local Backends\nOllamaEngine, OpenAICompatEngine, GemmaCpp, AFM"]
+        CloudEng["Cloud Backends\nCloudEngine (OpenAI/Anthropic/Google/DeepSeek/OpenRouter), LiteLLM"]
+        MultiEng["MultiEngine & GuardrailsEngine & InstrumentedEngine"]
+    end
+
+    subgraph P3 ["Primitive 3: Agentic Logic"]
+        AgentABC["BaseAgent & ToolUsingAgent & AgentRegistry\n(agents/_stubs.py)"]
+        Agents["SimpleAgent, OrchestratorAgent, NativeReActAgent,\nNativeOpenHandsAgent, RLMAgent, OperativeAgent, MonitorOperativeAgent"]
+        LoopGuard["LoopGuard (Python / openjarvis_rust)\n(agents/loop_guard.py)"]
+    end
+
+    subgraph P4 ["Primitive 4: Tools & Memory"]
+        Tools["BaseTool & ToolExecutor & MCPServer\n(tools/_stubs.py, mcp/server.py)"]
+        Persona["SystemPromptBuilder\n(SOUL.md, MEMORY.md, USER.md)"]
+        FactMem["MemoryService -> FactExtractor -> LocalFactStore\n(memory/service.py, memory/store.py)"]
+        DocMem["MemoryBackend (SQLite/Rust FTS5, FAISS, BM25, ColBERT, Hybrid, KG)\n(tools/storage/)"]
+    end
+
+    subgraph P5 ["Primitive 5: Learning & Traces"]
+        Bus["EventBus (core/events.py)"]
+        Traces["TraceCollector -> TraceStore (traces.db)\n& TraceAnalyzer"]
+        Telemetry["TelemetryStore (telemetry.db) & EnergyMonitor"]
+        Router["HeuristicRouter / LearnedRouterPolicy\n(learning/routing/)"]
+        LearnOrch["LearningOrchestrator & SpecSearchOrchestrator\n(DSPy, GEPA, ACE, SFT/LoRA, GRPO)"]
+    end
+
+    System --> P1
+    System --> P3
+    P3 --> P2
+    P3 --> P4
+    System --> Router
+    P2 --> Bus
+    P3 --> Bus
+    P4 --> Bus
+    Bus --> Traces
+    Bus --> Telemetry
+    Bus --> FactMem
+    Traces --> LearnOrch
+    Traces --> Router
+    LearnOrch -->|"Updates config / prompts / LoRA"| P3
+    LearnOrch -->|"Updates model selection"| Router

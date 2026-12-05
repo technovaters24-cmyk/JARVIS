@@ -1,0 +1,48 @@
+sequenceDiagram
+    actor User
+    participant Orch as QueryOrchestrator
+    participant Mem as Memory & PromptBuilder
+    participant Agent as BaseAgent / OrchestratorAgent
+    participant Guard as LoopGuard & Governance Hook
+    participant Exec as ToolExecutor
+    participant Sec as Security Gates (Rate/Cap/Taint/Confirm)
+    participant Eng as InferenceEngine (Wrapped)
+    participant Bus as EventBus & TraceCollector
+
+    User->>Orch: ask(query, agent, tools)
+    Orch->>Mem: load_configured_facts() + inject_context()
+    Mem-->>Orch: Context-augmented messages
+    Orch->>Agent: run(query, AgentContext)
+    Agent->>Bus: publish(AGENT_TURN_START)
+    Agent->>Exec: begin_session(conversation texts)
+
+    loop Up to max_turns
+        Agent->>Guard: compress_context(messages)
+        Agent->>Eng: generate(messages, tools)
+        Eng->>Bus: INFERENCE_START -> INFERENCE_END + TELEMETRY_RECORD
+        Eng-->>Agent: content + tool_calls + usage
+
+        alt No tool_calls returned
+            Agent->>Agent: _check_continuation() + _strip_think_tags()
+            Agent->>Bus: publish(AGENT_TURN_END)
+            Agent-->>Orch: AgentResult(content, tool_results, turns)
+        else Tool calls present
+            loop For each ToolCall
+                Agent->>Guard: _check_tool_allowed() + check_call()
+                Agent->>Exec: execute(ToolCall)
+                Exec->>Sec: RateLimiter -> BoundaryGuard -> CapabilityPolicy -> TaintSet -> Confirmation
+                alt Security gate failed
+                    Sec-->>Exec: ToolResult(success=false)
+                else Authorized
+                    Exec->>Exec: _BoundedToolRunner.submit(tool.execute)
+                    Exec->>Sec: auto_detect_taint() + InjectionScanner (if !is_local)
+                    Exec->>Bus: TOOL_CALL_START -> TOOL_CALL_END
+                end
+                Exec-->>Agent: ToolResult
+            end
+            Agent->>Agent: Append Role.TOOL messages and continue loop
+        end
+    end
+
+    Bus->>Bus: TraceCollector saves Trace -> TraceStore (traces.db)
+    Orch-->>User: Final response + telemetry

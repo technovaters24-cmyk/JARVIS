@@ -1,0 +1,17 @@
+flowchart TD
+    Mic["Microphone Stream\n(16 kHz Mono PCM, Ring Buffer)"] --> WakeWord["Stage 1: Always-On Wake-Word Spotter\n(openWakeWord / Porcupine, Lightweight Local)"]
+    WakeWord -->|"Idle / No Match"| Mic
+    WakeWord -->|"Detected: 'Hey J.A.R.V.I.S.'"| Chime["HUD Chime & Core State -> LISTENING\n(AudioSynthesizer + ArcReactorCore)"]
+    Chime --> VAD["Stage 2: Neural Voice Activity Detection\n(Silero VAD / WebRTC VAD + Hangover Timer)"]
+    VAD -->|"End-of-Speech Silence"| STT["Stage 3: Speech-to-Text\n(Faster-Whisper / Groq Whisper API)"]
+    STT -->|"Transcript + Hotword Bias ('JARVIS')"| Intent["Stage 4: Electron Main Control Plane\n(ChatService / AIProviderManager)"]
+    Intent -->|"Sensitive Action?"| Approval{"Approval Gate\n(Trusted Allowlist vs Prompt)"}
+    Approval -->|"Requires Approval"| PromptUI["HUD Confirmation Modal\n(User Approve / Deny)"]
+    Approval -->|"Allowlisted / Chat"| LLM["Reasoning Response\n(Gemini / Groq / Local Ollama)"]
+    PromptUI -->|"Approved"| LLM
+    LLM --> ModeSelect{"Voice Mode Selection"}
+    ModeSelect -->|"Mode A: Cinematic British J.A.R.V.I.S."| BritishTTS["Kokoro TTS ('bm_george') or\nCartesia/ElevenLabs British Voice"]
+    ModeSelect -->|"Mode B: Natural Conversational"| NaturalTTS["Kokoro TTS ('am_michael' / 'af_heart') or\nCloud Conversational Voice"]
+    BritishTTS --> SentencePipe["Sentence-Chunked Pipelined Playback\n(Core State -> SPEAKING + Barge-In Support)"]
+    NaturalTTS --> SentencePipe
+    SentencePipe -->|"Barge-In / Playback Complete"| Mic
