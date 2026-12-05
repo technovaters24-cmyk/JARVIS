@@ -186,6 +186,87 @@ export interface QuarantinedRecordDTO {
   reviewStatus: 'pending' | 'dismissed';
 }
 
+export type VoicePersonalityMode = 'CINEMATIC' | 'NATURAL';
+export type VoiceActivationMethod = 'push_to_talk' | 'wake_word';
+export type SttProviderKind = 'groq_whisper' | 'local_sidecar' | 'none';
+
+export interface VoiceConfigDTO {
+  mode: VoicePersonalityMode;
+  activationMethod: VoiceActivationMethod;
+  sttProvider: SttProviderKind;
+  speechSpeed: number;
+  volume: number;
+  muted: boolean;
+  autoSpeak: boolean;
+}
+
+export interface VoiceStatusDTO {
+  config: VoiceConfigDTO;
+  sttAvailable: boolean;
+  sttDetail: string;
+  ttsAvailable: boolean;
+  ttsDetail: string;
+  wakeWord: {
+    supported: boolean;
+    engine: string;
+    phrase: string;
+    active: boolean;
+    reason: string;
+  };
+}
+
+export interface VoiceTranscribeResultDTO {
+  success: boolean;
+  text: string;
+  provider: SttProviderKind;
+  latencyMs: number;
+  error?: string;
+  errorCode?: string;
+}
+
+export type AutomationPermissionMode = 'TRUSTED' | 'STRICT_APPROVAL';
+
+export interface ActionApprovalPromptDTO {
+  approvalId: string;
+  actionName: string;
+  targetResource: string;
+  reason: string;
+  expectedEffect: string;
+  expiresAt: string;
+}
+
+export interface ActionAuditLogDTO {
+  actionId: string;
+  actionName: string;
+  sanitizedParams: Record<string, unknown>;
+  riskTier: 'allowlisted_safe' | 'requires_approval' | 'forbidden';
+  approvalState: 'auto_trusted' | 'approved' | 'rejected' | 'forbidden' | 'expired' | 'param_mismatch';
+  success: boolean;
+  detail: string;
+  timestamp: string;
+  error?: string;
+}
+
+export interface AutomationStatusDTO {
+  permissionMode: AutomationPermissionMode;
+  trustedActions: string[];
+  approvalRequiredActions: string[];
+  forbiddenActionsCount: number;
+  recentLogs: ActionAuditLogDTO[];
+}
+
+export interface ActionExecutionResultDTO {
+  toolCallId: string;
+  toolName: string;
+  allowed: boolean;
+  success: boolean;
+  riskTier: 'allowlisted_safe' | 'requires_approval' | 'forbidden';
+  output?: unknown;
+  error?: string;
+  blockedReason?: string;
+  durationMs: number;
+}
+
 export interface SetKeyResult {
   success: boolean;
   error?: string;
@@ -228,6 +309,18 @@ export interface JarvisAPI {
   listQuarantinedMemory: () => Promise<QuarantinedRecordDTO[]>;
   dismissQuarantinedMemory: (id: string) => Promise<boolean>;
   exportMemoryBackup: () => Promise<{ success: boolean; path?: string; error?: string }>;
+
+  // Voice Intelligence Operations
+  getVoiceStatus: () => Promise<VoiceStatusDTO>;
+  setVoiceConfig: (config: Partial<VoiceConfigDTO>) => Promise<VoiceConfigDTO>;
+  transcribeVoiceAudio: (audioBytes: Uint8Array, mimeType: string, durationMs?: number) => Promise<VoiceTranscribeResultDTO>;
+
+  // Trusted Desktop Automation Operations
+  getAutomationStatus: () => Promise<AutomationStatusDTO>;
+  setAutomationMode: (mode: AutomationPermissionMode) => Promise<AutomationStatusDTO>;
+  executeAutomationAction: (actionName: string, args: Record<string, unknown>, reason?: string) => Promise<ActionExecutionResultDTO>;
+  onActionApprovalRequest: (callback: (prompt: ActionApprovalPromptDTO) => void) => () => void;
+  respondActionApproval: (approvalId: string, approved: boolean) => Promise<boolean>;
 }
 
 declare global {

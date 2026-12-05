@@ -15,6 +15,13 @@ import type {
   MemoryStatusDTO,
   MemoryFactDTO,
   QuarantinedRecordDTO,
+  VoiceConfigDTO,
+  VoiceStatusDTO,
+  VoiceTranscribeResultDTO,
+  AutomationPermissionMode,
+  AutomationStatusDTO,
+  ActionApprovalPromptDTO,
+  ActionExecutionResultDTO,
 } from '../shared/types';
 
 // Inlined IPC channel constants for strict sandboxed preload compatibility
@@ -51,6 +58,16 @@ const IPC = {
   MEMORY_LIST_QUARANTINE: 'jarvis:memory:list-quarantine',
   MEMORY_DISMISS_QUARANTINE: 'jarvis:memory:dismiss-quarantine',
   MEMORY_BACKUP: 'jarvis:memory:backup',
+
+  VOICE_STATUS: 'jarvis:voice:status',
+  VOICE_SET_CONFIG: 'jarvis:voice:set-config',
+  VOICE_TRANSCRIBE: 'jarvis:voice:transcribe',
+
+  AUTOMATION_STATUS: 'jarvis:automation:status',
+  AUTOMATION_SET_MODE: 'jarvis:automation:set-mode',
+  AUTOMATION_EXECUTE: 'jarvis:automation:execute',
+  AUTOMATION_APPROVAL_REQUEST: 'jarvis:automation:approval-request',
+  AUTOMATION_APPROVAL_RESPONSE: 'jarvis:automation:approval-response',
 } as const;
 
 const api: JarvisAPI = {
@@ -150,6 +167,46 @@ const api: JarvisAPI = {
   },
   exportMemoryBackup: async () => {
     return await ipcRenderer.invoke(IPC.MEMORY_BACKUP);
+  },
+
+  getVoiceStatus: async (): Promise<VoiceStatusDTO> => {
+    return await ipcRenderer.invoke(IPC.VOICE_STATUS);
+  },
+  setVoiceConfig: async (config: Partial<VoiceConfigDTO>): Promise<VoiceConfigDTO> => {
+    return await ipcRenderer.invoke(IPC.VOICE_SET_CONFIG, config);
+  },
+  transcribeVoiceAudio: async (
+    audioBytes: Uint8Array,
+    mimeType: string,
+    durationMs?: number
+  ): Promise<VoiceTranscribeResultDTO> => {
+    return await ipcRenderer.invoke(IPC.VOICE_TRANSCRIBE, audioBytes, mimeType, durationMs);
+  },
+
+  getAutomationStatus: async (): Promise<AutomationStatusDTO> => {
+    return await ipcRenderer.invoke(IPC.AUTOMATION_STATUS);
+  },
+  setAutomationMode: async (mode: AutomationPermissionMode): Promise<AutomationStatusDTO> => {
+    return await ipcRenderer.invoke(IPC.AUTOMATION_SET_MODE, mode);
+  },
+  executeAutomationAction: async (
+    actionName: string,
+    args: Record<string, unknown>,
+    reason?: string
+  ): Promise<ActionExecutionResultDTO> => {
+    return await ipcRenderer.invoke(IPC.AUTOMATION_EXECUTE, actionName, args, reason);
+  },
+  onActionApprovalRequest: (callback: (prompt: ActionApprovalPromptDTO) => void) => {
+    const sub = (_event: Electron.IpcRendererEvent, prompt: ActionApprovalPromptDTO) => {
+      callback(prompt);
+    };
+    ipcRenderer.on(IPC.AUTOMATION_APPROVAL_REQUEST, sub);
+    return () => {
+      ipcRenderer.removeListener(IPC.AUTOMATION_APPROVAL_REQUEST, sub);
+    };
+  },
+  respondActionApproval: async (approvalId: string, approved: boolean): Promise<boolean> => {
+    return await ipcRenderer.invoke(IPC.AUTOMATION_APPROVAL_RESPONSE, approvalId, approved);
   },
 };
 

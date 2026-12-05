@@ -1,19 +1,64 @@
-import { ipcMain, BrowserWindow, app } from 'electron';
+import { ipcMain, BrowserWindow, app, shell } from 'electron';
+import { execFile } from 'child_process';
+import * as path from 'path';
 import { IPC_CHANNELS } from '../../shared/constants';
 import { systemService } from '../services/systemService';
 import { chatService } from '../services/chatService';
 import { credentialStorageService } from '../services/credentialStorageService';
 import { aiProviderManager } from '../services/aiProviderManager';
 import { aiConfigService } from '../services/aiConfigService';
+import { voiceManagerService } from '../services/voice/voiceManager';
+import { DesktopAutomationService } from '../services/automation/desktopAutomationService';
+import { SqliteMemoryStore } from '../services/memory';
 import {
   assertTrustedIpcSender,
   isValidAIProviderId,
   validateChatInput,
   validateProviderConfigPatch,
 } from './validation';
-import type { CloudProviderId } from '../../shared/types';
+import type { CloudProviderId, VoiceConfigDTO } from '../../shared/types';
 
 export function registerIpcHandlers(mainWindow: BrowserWindow): void {
+  const automationService = new DesktopAutomationService({
+    getTelemetry: () => systemService.getTelemetry(),
+    runDiagnostics: () => systemService.runDiagnostics(),
+    getAppInfo: () => ({
+      name: 'J.A.R.V.I.S. Desktop',
+      version: app.getVersion() || '1.0.0',
+      electronVersion: process.versions.electron,
+    }),
+    searchMemorySafe: (query: string) =>
+      chatService.getMemoryStore().retriever.retrieveContext(query, { limit: 5, includeQuarantined: false }),
+    openExternalUrl: async (url: string) => {
+      await shell.openExternal(url);
+    },
+    openApprovedApp: async (appKey: string) => {
+      const exe = appKey === 'notepad' ? 'notepad.exe' : 'calc.exe';
+      execFile(exe, [], { windowsHide: false });
+      return `Launched ${exe}`;
+    },
+    getApprovedNotesDir: () => {
+      let dir = '';
+      try {
+        dir = app.getPath('userData');
+      } catch {
+        dir = path.join(process.env.APPDATA || '', 'jarvis-desktop');
+      }
+      return path.join(dir, 'notes');
+    },
+    recordTrace: (entry) => {
+      const store = chatService.getMemoryStore();
+      if (store instanceof SqliteMemoryStore) {
+        store.recordTrace(entry);
+      }
+    },
+  });
+
+  automationService.setApprovalListener((prompt) => {
+    if (!mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(IPC_CHANNELS.AUTOMATION_APPROVAL_REQUEST, prompt);
+    }
+  });
   // Window management
   ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, (event) => {
     assertTrustedIpcSender(event, mainWindow);
@@ -206,6 +251,85 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
     assertTrustedIpcSender(event, mainWindow);
     return chatService.exportMemoryBackup();
   });
+
+  // Voice Intelligence Operations
+  ipcMain.handle(IPC_CHANNELS.VOICE_STATUS, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
+    return voiceManagerService.getStatus();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.VOICE_SET_CONFIG, (event, rawConfig: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+      return voiceManagerService.getConfig();
+    }
+    return voiceManagerService.updateConfig(rawConfig as Partial<VoiceConfigDTO>);
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.VOICE_TRANSCRIBE,
+    async (event, audioBytes: unknown, mimeType: unknown, durationMs?: unknown) => {
+      assertTrustedIpcSender(event, mainWindow);
+      if (!(audioBytes instanceof Uint8Array)) {
+        return {
+          success: false,
+          text: '',
+          provider: voiceManagerService.getConfig().sttProvider,
+          latencyMs: 0,
+          errorCode: 'ERR_INVALID_AUDIO_PAYLOAD',
+          error: 'Expected Uint8Array audio payload.',
+        };
+      }
+      const cleanMime = typeof mimeType === 'string' && mimeType.length < 64 ? mimeType : 'audio/webm';
+      const cleanDur = typeof durationMs === 'number' && Number.isFinite(durationMs) ? durationMs : undefined;
+      return await voiceManagerService.transcribe({
+        audioBytes,
+        mimeType: cleanMime,
+        durationMs: cleanDur,
+      });
+    }
+  );
+
+  // Trusted Desktop Automation Operations
+  ipcMain.handle(IPC_CHANNELS.AUTOMATION_STATUS, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
+    return automationService.getStatus();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.AUTOMATION_SET_MODE, (event, mode: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    if (mode === 'TRUSTED' || mode === 'STRICT_APPROVAL') {
+      automationService.setPermissionMode(mode);
+    }
+    return automationService.getStatus();
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.AUTOMATION_EXECUTE,
+    async (event, actionName: unknown, args: unknown, reason?: unknown) => {
+      assertTrustedIpcSender(event, mainWindow);
+      if (typeof actionName !== 'string' || !actionName.trim() || actionName.length > 100) {
+        throw new Error('Invalid automation action name.');
+      }
+      const cleanArgs =
+        args && typeof args === 'object' && !Array.isArray(args)
+          ? (args as Record<string, unknown>)
+          : {};
+      const cleanReason = typeof reason === 'string' ? reason.slice(0, 200) : undefined;
+      return await automationService.executeAction(actionName, cleanArgs, { reason: cleanReason });
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.AUTOMATION_APPROVAL_RESPONSE,
+    (event, approvalId: unknown, approved: unknown) => {
+      assertTrustedIpcSender(event, mainWindow);
+      if (typeof approvalId !== 'string' || typeof approved !== 'boolean') {
+        return false;
+      }
+      return automationService.resolveApproval(approvalId, approved);
+    }
+  );
 
   // Broadcast telemetry update stream every 2 seconds
   const telemetryInterval = setInterval(() => {

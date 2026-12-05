@@ -33,4 +33,14 @@ export const IPC_CHANNELS = {
   MEMORY_LIST_QUARANTINE: 'jarvis:memory:list-quarantine',
   MEMORY_DISMISS_QUARANTINE: 'jarvis:memory:dismiss-quarantine',
   MEMORY_BACKUP: 'jarvis:memory:backup',
+
+  VOICE_STATUS: 'jarvis:voice:status',
+  VOICE_SET_CONFIG: 'jarvis:voice:set-config',
+  VOICE_TRANSCRIBE: 'jarvis:voice:transcribe',
+
+  AUTOMATION_STATUS: 'jarvis:automation:status',
+  AUTOMATION_SET_MODE: 'jarvis:automation:set-mode',
+  AUTOMATION_EXECUTE: 'jarvis:automation:execute',
+  AUTOMATION_APPROVAL_REQUEST: 'jarvis:automation:approval-request',
+  AUTOMATION_APPROVAL_RESPONSE: 'jarvis:automation:approval-response',
 } as const;

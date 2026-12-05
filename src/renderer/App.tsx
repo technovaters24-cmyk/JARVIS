@@ -5,6 +5,8 @@ import type {
   CoreVisualState,
   DiagnosticResult,
   StreamLifecycleState,
+  ActionApprovalPromptDTO,
+  VoiceConfigDTO,
 } from '@shared/types';
 import { TitleBar } from './components/common/TitleBar';
 import { LeftSidebar, type NavView } from './components/sidebar/LeftSidebar';
@@ -17,7 +19,14 @@ import { RightPanel } from './components/telemetry/RightPanel';
 import { BottomCommandBar } from './components/command/BottomCommandBar';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { BackgroundParticles } from './components/common/BackgroundParticles';
+import { ActionApprovalModal } from './components/common/ActionApprovalModal';
 import { soundFx } from './components/common/AudioSynthesizer';
+import {
+  speakWithPersonality,
+  startPushToTalkCapture,
+  stopSpeaking,
+  type PushToTalkSession,
+} from './services/voiceRuntime';
 import './styles/globals.css';
 
 export const App: React.FC = () => {
@@ -27,9 +36,21 @@ export const App: React.FC = () => {
   // Core Visual State: 'idle' | 'listening' | 'processing' | 'speaking' | 'error'
   const [coreState, setCoreState] = useState<CoreVisualState>('idle');
   const [isVoiceActive, setIsVoiceActive] = useState<boolean>(false);
+  const [micLevel, setMicLevel] = useState<number>(0);
+  const [pendingApproval, setPendingApproval] = useState<ActionApprovalPromptDTO | null>(null);
+  const [voiceConfig, setVoiceConfig] = useState<VoiceConfigDTO>({
+    mode: 'CINEMATIC',
+    activationMethod: 'push_to_talk',
+    sttProvider: 'groq_whisper',
+    speechSpeed: 1.0,
+    volume: 0.9,
+    muted: false,
+    autoSpeak: true,
+  });
   const [streamState, setStreamState] = useState<StreamLifecycleState>('IDLE');
   const [activeStreamProvider, setActiveStreamProvider] = useState<string | undefined>(undefined);
-  const activeStreamRef = useRef<{ requestId: string; messageId: string } | null>(null);
+  const activeStreamRef = useRef<{ requestId: string; messageId: string; speakReply?: boolean } | null>(null);
+  const pttSessionRef = useRef<PushToTalkSession | null>(null);
   const deltaBufferRef = useRef<string>('');
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -77,13 +98,33 @@ export const App: React.FC = () => {
       }).catch(() => {});
     }
 
+    if (window.jarvisAPI?.getVoiceStatus) {
+      window.jarvisAPI.getVoiceStatus().then((st) => {
+        if (st?.config) setVoiceConfig(st.config);
+      }).catch(() => {});
+    }
+
+    const unsubApproval = window.jarvisAPI?.onActionApprovalRequest?.((prompt) => {
+      setPendingApproval(prompt);
+    });
+
     // Live stream listener
     if (window.jarvisAPI?.onTelemetryUpdate) {
       const unsubscribe = window.jarvisAPI.onTelemetryUpdate((data) => {
         setTelemetry(data);
       });
-      return unsubscribe;
+      return () => {
+        unsubscribe();
+        unsubApproval?.();
+        pttSessionRef.current?.cancel();
+        stopSpeaking();
+      };
     }
+    return () => {
+      unsubApproval?.();
+      pttSessionRef.current?.cancel();
+      stopSpeaking();
+    };
   }, []);
 
   const flushBufferedDeltas = useCallback(() => {
@@ -146,12 +187,26 @@ export const App: React.FC = () => {
             };
           })
         );
+        const shouldSpeak = Boolean(active.speakReply && voiceConfig.autoSpeak && !voiceConfig.muted);
         activeStreamRef.current = null;
         setStreamState(ev.state);
         setActiveStreamProvider(undefined);
         if (ev.type === 'complete') {
           soundFx.playMessageChime();
-          setCoreState('idle');
+          const replyText = finalMsg?.content || '';
+          if (shouldSpeak && replyText) {
+            setCoreState('speaking');
+            speakWithPersonality(replyText, {
+              mode: voiceConfig.mode,
+              speed: voiceConfig.speechSpeed,
+              volume: voiceConfig.volume,
+              muted: voiceConfig.muted,
+              onEnd: () => setCoreState('idle'),
+              onError: () => setCoreState('idle'),
+            });
+          } else {
+            setCoreState('idle');
+          }
         } else if (ev.type === 'error') {
           setCoreState('error');
           setTimeout(() => setCoreState('idle'), 2000);
@@ -177,7 +232,7 @@ export const App: React.FC = () => {
   }, []);
 
   // Handle User Message Dispatch (Streaming-first with request/response fallback)
-  const handleSendMessage = useCallback(async (text: string) => {
+  const handleSendMessage = useCallback(async (text: string, opts?: { speakReply?: boolean }) => {
     if (!text.trim()) return;
 
     const nowTime = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -199,7 +254,7 @@ export const App: React.FC = () => {
         type: 'text',
       };
 
-      activeStreamRef.current = { requestId, messageId: placeholderId };
+      activeStreamRef.current = { requestId, messageId: placeholderId, speakReply: opts?.speakReply };
       deltaBufferRef.current = '';
       setStreamState('CONNECTING');
       setCoreState('processing');
@@ -259,22 +314,87 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Handle Voice Toggle
-  const handleToggleVoice = useCallback(() => {
+  // Real Push-to-Talk Voice Capture -> Electron STT -> Streaming Chat -> Dual TTS
+  const handleToggleVoice = useCallback(async () => {
     if (!isVoiceActive) {
-      setIsVoiceActive(true);
-      setCoreState('listening');
+      stopSpeaking();
+      try {
+        const latestVoice = await window.jarvisAPI?.getVoiceStatus?.();
+        if (latestVoice?.config) setVoiceConfig(latestVoice.config);
 
-      // Simulated voice prompt recognition after 3 seconds of listening
-      const voiceTimer = setTimeout(() => {
-        handleSendMessage('Run full diagnostics and verify defense perimeter');
+        setIsVoiceActive(true);
+        setCoreState('listening');
+
+        const session = await startPushToTalkCapture({
+          maxDurationMs: 30000,
+          onLevel: (lvl) => setMicLevel(lvl),
+          onError: (errMsg) => {
+            setIsVoiceActive(false);
+            setCoreState('error');
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `jarvis-voice-err-${Date.now()}`,
+                sender: 'jarvis',
+                content: `Voice capture error: ${errMsg}`,
+                timestamp: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+                type: 'warning',
+                metadata: { affectedSubsystems: ['VOICE_CAPTURE'] },
+              },
+            ]);
+            setTimeout(() => setCoreState('idle'), 2000);
+          },
+          onComplete: async (audioBytes, mimeType, durationMs) => {
+            setIsVoiceActive(false);
+            setMicLevel(0);
+            if (!window.jarvisAPI?.transcribeVoiceAudio) {
+              setCoreState('idle');
+              return;
+            }
+            setCoreState('processing');
+            const stt = await window.jarvisAPI.transcribeVoiceAudio(audioBytes, mimeType, durationMs);
+            if (stt.success && stt.text) {
+              await handleSendMessage(stt.text, { speakReply: true });
+            } else {
+              setCoreState('error');
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `jarvis-stt-err-${Date.now()}`,
+                  sender: 'jarvis',
+                  content: `Voice recognition unavailable (${stt.errorCode || 'STT_ERROR'}): ${stt.error || 'Could not transcribe audio.'}`,
+                  timestamp: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+                  type: 'warning',
+                  metadata: { affectedSubsystems: ['VOICE_STT'] },
+                },
+              ]);
+              setTimeout(() => setCoreState('idle'), 2000);
+            }
+          },
+        });
+        pttSessionRef.current = session;
+      } catch (err: any) {
         setIsVoiceActive(false);
-      }, 3500);
-
-      return () => clearTimeout(voiceTimer);
+        setMicLevel(0);
+        setCoreState('error');
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `jarvis-mic-err-${Date.now()}`,
+            sender: 'jarvis',
+            content: `Microphone permission or device error: ${err?.message || 'Unable to access microphone.'}`,
+            timestamp: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+            type: 'warning',
+            metadata: { affectedSubsystems: ['MICROPHONE'] },
+          },
+        ]);
+        setTimeout(() => setCoreState('idle'), 2000);
+      }
     } else {
+      pttSessionRef.current?.stop();
+      pttSessionRef.current = null;
       setIsVoiceActive(false);
-      setCoreState('idle');
+      setMicLevel(0);
     }
   }, [isVoiceActive, handleSendMessage]);
 
@@ -423,6 +543,23 @@ export const App: React.FC = () => {
         coreState={coreState}
         onToggleVoice={handleToggleVoice}
         isVoiceActive={isVoiceActive}
+        micLevel={micLevel}
+        onStopSpeaking={() => {
+          stopSpeaking();
+          setCoreState('idle');
+        }}
+      />
+
+      <ActionApprovalModal
+        prompt={pendingApproval}
+        onApprove={(id) => {
+          setPendingApproval(null);
+          window.jarvisAPI?.respondActionApproval?.(id, true).catch(() => {});
+        }}
+        onReject={(id) => {
+          setPendingApproval(null);
+          window.jarvisAPI?.respondActionApproval?.(id, false).catch(() => {});
+        }}
       />
     </div>
   );

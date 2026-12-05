@@ -1,5 +1,5 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { Mic, MicOff, Send, Terminal, Wifi, CornerDownLeft } from 'lucide-react';
+import React, { useState, useRef } from 'react';
+import { Mic, MicOff, Terminal, Wifi, CornerDownLeft, VolumeX } from 'lucide-react';
 import type { CoreVisualState } from '@shared/types';
 import { soundFx } from '../common/AudioSynthesizer';
 
@@ -8,6 +8,8 @@ interface BottomCommandBarProps {
   coreState: CoreVisualState;
   onToggleVoice: () => void;
   isVoiceActive: boolean;
+  micLevel?: number;
+  onStopSpeaking?: () => void;
 }
 
 export const BottomCommandBar: React.FC<BottomCommandBarProps> = ({
@@ -15,6 +17,8 @@ export const BottomCommandBar: React.FC<BottomCommandBarProps> = ({
   coreState,
   onToggleVoice,
   isVoiceActive,
+  micLevel = 0,
+  onStopSpeaking,
 }) => {
   const [inputText, setInputText] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -210,27 +214,58 @@ export const BottomCommandBar: React.FC<BottomCommandBarProps> = ({
           justifyContent: 'flex-end',
         }}
       >
-        {/* Animated Waveform when listening */}
+        {/* Real AnalyserNode RMS Waveform when recording */}
         {isVoiceActive && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
-            {[14, 22, 10, 26, 18, 12].map((height, i) => (
-              <div
-                key={i}
-                style={{
-                  width: '3px',
-                  height: `${height}px`,
-                  backgroundColor: '#00ffaa',
-                  boxShadow: '0 0 6px #00ffaa',
-                  animation: `pulseGlow 0.8s infinite ease-in-out ${i * 0.12}s`,
-                }}
-              />
-            ))}
+          <div
+            title={`Microphone input level: ${Math.round(micLevel * 100)}%`}
+            style={{ display: 'flex', alignItems: 'center', gap: '3px', height: '28px' }}
+          >
+            {[0.45, 0.75, 1.0, 0.85, 0.55].map((scale, i) => {
+              const barPx = Math.max(4, Math.round(4 + micLevel * 22 * scale));
+              return (
+                <div
+                  key={i}
+                  style={{
+                    width: '3px',
+                    height: `${barPx}px`,
+                    backgroundColor: '#00ffaa',
+                    boxShadow: '0 0 6px #00ffaa',
+                    transition: 'height 0.06s linear',
+                  }}
+                />
+              );
+            })}
           </div>
+        )}
+
+        {coreState === 'speaking' && onStopSpeaking && (
+          <button
+            type="button"
+            onClick={onStopSpeaking}
+            title="Interrupt J.A.R.V.I.S. speech output"
+            style={{
+              height: '36px',
+              padding: '0 10px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              backgroundColor: 'rgba(255, 170, 0, 0.16)',
+              border: '1px solid #ffaa00',
+              borderRadius: '3px',
+              color: '#ffdd88',
+              fontFamily: 'var(--font-mono)',
+              fontSize: '10px',
+              cursor: 'pointer',
+            }}
+          >
+            <VolumeX size={13} />
+            <span>MUTE TTS</span>
+          </button>
         )}
 
         <button
           onClick={handleMicClick}
-          title={isVoiceActive ? 'Disengage Voice Subsystem' : 'Engage Voice Recognition'}
+          title={isVoiceActive ? 'Stop Recording & Transcribe' : 'Push-to-Talk Voice Input'}
           className="hud-corner-cut-sm"
           style={{
             height: '42px',
