@@ -154,6 +154,38 @@ export interface TestProviderResult {
   error?: string;
 }
 
+export interface MemoryStatusDTO {
+  engine: 'sqlite_fts5' | 'json_fallback';
+  available: boolean;
+  dbPath: string;
+  conversationCount: number;
+  messageCount: number;
+  factCount: number;
+  quarantinedCount: number;
+  traceCount: number;
+  migrationCompleted: boolean;
+  fts5Enabled: boolean;
+  lastError?: string;
+}
+
+export interface MemoryFactDTO {
+  id: string;
+  content: string;
+  category: 'preference' | 'project' | 'context' | 'note';
+  trustTier: 'trusted' | 'auto' | 'quarantined';
+  source: 'user_explicit' | 'assistant_extracted';
+  createdAt: string;
+}
+
+export interface QuarantinedRecordDTO {
+  id: string;
+  suspiciousContent: string;
+  reason: string;
+  source: string;
+  createdAt: string;
+  reviewStatus: 'pending' | 'dismissed';
+}
+
 export interface SetKeyResult {
   success: boolean;
   error?: string;
@@ -187,6 +219,15 @@ export interface JarvisAPI {
   deleteApiKey: (provider: CloudProviderId) => Promise<boolean>;
   testProvider: (provider: AIProviderId) => Promise<TestProviderResult>;
   checkLocalBackendHealth: () => Promise<LocalBackendHealth>;
+
+  // Persistent Memory Operations
+  getMemoryStatus: () => Promise<MemoryStatusDTO>;
+  listMemoryFacts: () => Promise<MemoryFactDTO[]>;
+  addMemoryFact: (content: string, category?: MemoryFactDTO['category']) => Promise<{ accepted: boolean; reason?: string }>;
+  removeMemoryFact: (factId: string) => Promise<boolean>;
+  listQuarantinedMemory: () => Promise<QuarantinedRecordDTO[]>;
+  dismissQuarantinedMemory: (id: string) => Promise<boolean>;
+  exportMemoryBackup: () => Promise<{ success: boolean; path?: string; error?: string }>;
 }
 
 declare global {

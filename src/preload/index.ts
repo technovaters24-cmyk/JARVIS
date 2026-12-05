@@ -12,6 +12,9 @@ import type {
   CloudProviderId,
   LocalBackendHealth,
   ChatStreamEvent,
+  MemoryStatusDTO,
+  MemoryFactDTO,
+  QuarantinedRecordDTO,
 } from '../shared/types';
 
 // Inlined IPC channel constants for strict sandboxed preload compatibility
@@ -40,6 +43,14 @@ const IPC = {
   AI_DELETE_KEY: 'jarvis:ai:delete-key',
   AI_TEST_PROVIDER: 'jarvis:ai:test-provider',
   LOCAL_HEALTH: 'jarvis:local:health',
+
+  MEMORY_STATUS: 'jarvis:memory:status',
+  MEMORY_LIST_FACTS: 'jarvis:memory:list-facts',
+  MEMORY_ADD_FACT: 'jarvis:memory:add-fact',
+  MEMORY_REMOVE_FACT: 'jarvis:memory:remove-fact',
+  MEMORY_LIST_QUARANTINE: 'jarvis:memory:list-quarantine',
+  MEMORY_DISMISS_QUARANTINE: 'jarvis:memory:dismiss-quarantine',
+  MEMORY_BACKUP: 'jarvis:memory:backup',
 } as const;
 
 const api: JarvisAPI = {
@@ -117,6 +128,28 @@ const api: JarvisAPI = {
   },
   checkLocalBackendHealth: async (): Promise<LocalBackendHealth> => {
     return await ipcRenderer.invoke(IPC.LOCAL_HEALTH);
+  },
+
+  getMemoryStatus: async (): Promise<MemoryStatusDTO> => {
+    return await ipcRenderer.invoke(IPC.MEMORY_STATUS);
+  },
+  listMemoryFacts: async (): Promise<MemoryFactDTO[]> => {
+    return await ipcRenderer.invoke(IPC.MEMORY_LIST_FACTS);
+  },
+  addMemoryFact: async (content: string, category?: MemoryFactDTO['category']) => {
+    return await ipcRenderer.invoke(IPC.MEMORY_ADD_FACT, content, category);
+  },
+  removeMemoryFact: async (factId: string): Promise<boolean> => {
+    return await ipcRenderer.invoke(IPC.MEMORY_REMOVE_FACT, factId);
+  },
+  listQuarantinedMemory: async (): Promise<QuarantinedRecordDTO[]> => {
+    return await ipcRenderer.invoke(IPC.MEMORY_LIST_QUARANTINE);
+  },
+  dismissQuarantinedMemory: async (id: string): Promise<boolean> => {
+    return await ipcRenderer.invoke(IPC.MEMORY_DISMISS_QUARANTINE, id);
+  },
+  exportMemoryBackup: async () => {
+    return await ipcRenderer.invoke(IPC.MEMORY_BACKUP);
   },
 };
 

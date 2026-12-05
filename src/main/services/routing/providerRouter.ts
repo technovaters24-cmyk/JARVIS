@@ -34,6 +34,8 @@ export interface RouteOptions {
   /** Optional explicit manual override for a single request. Prevents silent provider switching unless allowFallback is true. */
   explicitProvider?: AIProviderId;
   allowFallback?: boolean;
+  /** Passive non-executable reference context retrieved from trusted local memory. */
+  retrievedContext?: string;
 }
 
 export interface StreamRouteOptions extends RouteOptions {
@@ -152,7 +154,10 @@ export class ProviderRouter {
   ): Promise<AIResponse> {
     const startTime = performance.now();
     const config = this.deps.getConfig();
-    const systemPrompt = this.deps.getSystemPrompt();
+    const basePrompt = this.deps.getSystemPrompt();
+    const systemPrompt = options?.retrievedContext
+      ? `${basePrompt}\n\n${options.retrievedContext}`
+      : basePrompt;
 
     const primaryId: AIProviderId = options?.explicitProvider ?? config.primaryProvider ?? 'gemini';
     const allowFallback =
@@ -405,7 +410,10 @@ export class ProviderRouter {
   ): Promise<StreamAIResponse> {
     const startTime = performance.now();
     const config = this.deps.getConfig();
-    const systemPrompt = this.deps.getSystemPrompt();
+    const basePrompt = this.deps.getSystemPrompt();
+    const systemPrompt = options?.retrievedContext
+      ? `${basePrompt}\n\n${options.retrievedContext}`
+      : basePrompt;
 
     const primaryId: AIProviderId = options.explicitProvider ?? config.primaryProvider ?? 'gemini';
     const allowFallback =

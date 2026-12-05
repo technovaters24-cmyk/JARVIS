@@ -25,4 +25,12 @@ export const IPC_CHANNELS = {
   AI_DELETE_KEY: 'jarvis:ai:delete-key',
   AI_TEST_PROVIDER: 'jarvis:ai:test-provider',
   LOCAL_HEALTH: 'jarvis:local:health',
+
+  MEMORY_STATUS: 'jarvis:memory:status',
+  MEMORY_LIST_FACTS: 'jarvis:memory:list-facts',
+  MEMORY_ADD_FACT: 'jarvis:memory:add-fact',
+  MEMORY_REMOVE_FACT: 'jarvis:memory:remove-fact',
+  MEMORY_LIST_QUARANTINE: 'jarvis:memory:list-quarantine',
+  MEMORY_DISMISS_QUARANTINE: 'jarvis:memory:dismiss-quarantine',
+  MEMORY_BACKUP: 'jarvis:memory:backup',
 } as const;

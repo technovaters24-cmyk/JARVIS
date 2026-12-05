@@ -73,6 +73,40 @@ export interface IContextRetriever {
   retrieveContext(query: string, options?: RetrieveContextOptions): RetrievedContextItem[];
 }
 
+export interface QuarantinedMemoryRecord {
+  id: string;
+  suspiciousContent: string;
+  reason: string;
+  source: string;
+  createdAt: string;
+  reviewStatus: 'pending' | 'dismissed';
+}
+
+export interface ExecutionTraceEntry {
+  traceId: string;
+  agentId: string;
+  taskId: string;
+  toolName?: string;
+  executionState: string;
+  detail: string;
+  timestamp: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface MemoryStoreStats {
+  engine: 'sqlite_fts5' | 'json_fallback';
+  available: boolean;
+  dbPath: string;
+  conversationCount: number;
+  messageCount: number;
+  factCount: number;
+  quarantinedCount: number;
+  traceCount: number;
+  migrationCompleted: boolean;
+  fts5Enabled: boolean;
+  lastError?: string;
+}
+
 export interface IMemoryStore {
   readonly conversation: IConversationMemory;
   readonly preferences: IPreferenceMemory;

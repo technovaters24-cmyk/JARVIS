@@ -19,6 +19,11 @@ out/
 credentials.enc
 chat-messages.json
 ai-config.json
+jarvis-memory-state.json
+*.db
+*.db-wal
+*.db-shm
+*.corrupt-*
 
 # Logs
 logs
