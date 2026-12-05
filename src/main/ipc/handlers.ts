@@ -129,10 +129,45 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
     return chatService.getSavedMessages();
   });
 
-  // Diagnostics
+  // Diagnostics (Real live subsystem probe across Host, Providers, Memory, Voice & Automation)
   ipcMain.handle(IPC_CHANNELS.DIAGNOSTIC_RUN, (event) => {
     assertTrustedIpcSender(event, mainWindow);
-    return systemService.runDiagnostics();
+    const base = systemService.runDiagnostics();
+    const aiStatus = aiProviderManager.getStatus();
+    const memStatus = chatService.getMemoryStatus();
+    const voiceStatus = voiceManagerService.getStatus();
+    const autoStatus = automationService.getStatus();
+
+    const cloudOnline = aiStatus.providers.gemini.hasKey || aiStatus.providers.groq.hasKey;
+    const localCfg = aiStatus.config.local;
+
+    return [
+      ...base,
+      {
+        subsystem: 'AI_PROVIDER_MATRIX',
+        status: cloudOnline ? 'ONLINE' : 'DEGRADED',
+        integrity: cloudOnline ? 100 : 60,
+        detail: `Primary=${aiStatus.config.primaryProvider} | GeminiKey=${aiStatus.providers.gemini.hasKey} | GroqKey=${aiStatus.providers.groq.hasKey} | Local=${localCfg?.enabled ? 'ENABLED' : 'OPTIONAL_OFF'}`,
+      },
+      {
+        subsystem: 'SQLITE_MEMORY_STORE',
+        status: memStatus.available ? 'ONLINE' : 'DEGRADED',
+        integrity: memStatus.fts5Enabled ? 100 : 85,
+        detail: `Engine=${memStatus.engine} | FTS5=${memStatus.fts5Enabled} | Facts=${memStatus.factCount} | Quarantined=${memStatus.quarantinedCount}`,
+      },
+      {
+        subsystem: 'VOICE_INTELLIGENCE',
+        status: voiceStatus.sttAvailable ? 'ONLINE' : 'STANDBY',
+        integrity: voiceStatus.sttAvailable ? 98 : 75,
+        detail: `Mode=${voiceStatus.config.mode} | STT=${voiceStatus.sttDetail} | WakeWord=${voiceStatus.wakeWord.supported ? 'READY' : 'PUSH_TO_TALK_ONLY'}`,
+      },
+      {
+        subsystem: 'TRUSTED_AUTOMATION_GATE',
+        status: 'ONLINE',
+        integrity: 100,
+        detail: `Mode=${autoStatus.permissionMode} | Trusted=${autoStatus.trustedActions.length} | ApprovalRequired=${autoStatus.approvalRequiredActions.length} | ForbiddenBlocked=${autoStatus.forbiddenActionsCount}`,
+      },
+    ];
   });
 
   // Application Info

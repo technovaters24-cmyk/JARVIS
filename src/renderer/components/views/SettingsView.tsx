@@ -9,16 +9,18 @@ import {
   Key,
   Sparkles,
   RefreshCw,
-  Lock,
   Trash2,
   ShieldCheck,
-  AlertCircle,
   Activity,
   ArrowRightLeft,
   Zap,
   Server,
+  Mic,
+  Database,
+  Cpu,
 } from 'lucide-react';
 import { soundFx } from '../common/AudioSynthesizer';
+import { inspectBrowserTtsVoices, speakWithPersonality } from '../../services/voiceRuntime';
 import type {
   MultiAIStatus,
   AIProviderId,
@@ -27,6 +29,13 @@ import type {
   LocalBackendKind,
   ProviderConfig,
   TestProviderResult,
+  VoiceStatusDTO,
+  VoicePersonalityMode,
+  SttProviderKind,
+  MemoryStatusDTO,
+  MemoryFactDTO,
+  QuarantinedRecordDTO,
+  AutomationStatusDTO,
 } from '@shared/types';
 
 interface SettingsViewProps {
@@ -133,6 +142,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     health?: LocalBackendHealth;
   }>({ checking: false });
 
+  // Mission 06: Voice, Memory, and Automation State
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatusDTO | null>(null);
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatusDTO | null>(null);
+  const [memoryFacts, setMemoryFacts] = useState<MemoryFactDTO[]>([]);
+  const [quarantinedRecords, setQuarantinedRecords] = useState<QuarantinedRecordDTO[]>([]);
+  const [newFactInput, setNewFactInput] = useState('');
+  const [memoryNotice, setMemoryNotice] = useState<string | null>(null);
+  const [automationStatus, setAutomationStatus] = useState<AutomationStatusDTO | null>(null);
+  const [automationNotice, setAutomationNotice] = useState<string | null>(null);
+
   const fetchAIStatus = async () => {
     try {
       if (window.jarvisAPI?.getAIStatus) {
@@ -151,11 +170,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const fetchMission06Statuses = async () => {
+    try {
+      if (window.jarvisAPI?.getVoiceStatus) {
+        setVoiceStatus(await window.jarvisAPI.getVoiceStatus());
+      }
+      if (window.jarvisAPI?.getMemoryStatus) {
+        setMemoryStatus(await window.jarvisAPI.getMemoryStatus());
+      }
+      if (window.jarvisAPI?.listMemoryFacts) {
+        setMemoryFacts(await window.jarvisAPI.listMemoryFacts());
+      }
+      if (window.jarvisAPI?.listQuarantinedMemory) {
+        setQuarantinedRecords(await window.jarvisAPI.listQuarantinedMemory());
+      }
+      if (window.jarvisAPI?.getAutomationStatus) {
+        setAutomationStatus(await window.jarvisAPI.getAutomationStatus());
+      }
+    } catch {
+      // ignore initial load errors
+    }
+  };
+
   useEffect(() => {
     if (window.jarvisAPI?.getAppInfo) {
       window.jarvisAPI.getAppInfo().then(setAppInfo).catch(() => {});
     }
     fetchAIStatus();
+    fetchMission06Statuses();
   }, []);
 
   const handleToggleSound = () => {
@@ -1172,6 +1214,313 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </span>
         </div>
       </div>
+
+      {/* VOICE INTELLIGENCE DECK */}
+      {voiceStatus && (
+        <div
+          className="hud-panel hud-corner-cut-sm"
+          style={{
+            padding: '18px 20px',
+            backgroundColor: 'rgba(6, 14, 25, 0.8)',
+            border: '1px solid rgba(0, 243, 255, 0.25)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '12px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Mic size={18} color="#00f3ff" />
+              <h4 style={{ fontFamily: 'var(--font-orbitron)', fontSize: '13px', color: '#e6f9ff' }}>
+                VOICE INTELLIGENCE & DUAL TTS
+              </h4>
+            </div>
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#ffaa00' }}>
+              WAKE WORD ({voiceStatus.wakeWord.phrase}): {voiceStatus.wakeWord.supported ? 'ACTIVE' : 'PUSH-TO-TALK FALLBACK'}
+            </span>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(150px, 1fr))', gap: '10px', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+            <div>
+              <span style={{ color: '#6ba4c4' }}>PERSONALITY: </span>
+              <select
+                value={voiceStatus.config.mode}
+                onChange={async (e) => {
+                  const updated = await window.jarvisAPI.setVoiceConfig({ mode: e.target.value as VoicePersonalityMode });
+                  setVoiceStatus((prev) => (prev ? { ...prev, config: updated } : prev));
+                }}
+                style={{ background: '#030810', color: '#00f3ff', border: '1px solid rgba(0,243,255,0.3)', padding: '3px 6px' }}
+              >
+                <option value="CINEMATIC">CINEMATIC (British-Inspired)</option>
+                <option value="NATURAL">NATURAL (Conversational)</option>
+              </select>
+            </div>
+
+            <div>
+              <span style={{ color: '#6ba4c4' }}>STT ENGINE: </span>
+              <select
+                value={voiceStatus.config.sttProvider}
+                onChange={async (e) => {
+                  await window.jarvisAPI.setVoiceConfig({ sttProvider: e.target.value as SttProviderKind });
+                  setVoiceStatus(await window.jarvisAPI.getVoiceStatus());
+                }}
+                style={{ background: '#030810', color: '#00f3ff', border: '1px solid rgba(0,243,255,0.3)', padding: '3px 6px' }}
+              >
+                <option value="groq_whisper">Groq Whisper (Cloud Audio)</option>
+                <option value="local_sidecar">Local Sidecar (127.0.0.1)</option>
+                <option value="none">Disabled</option>
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              <button
+                type="button"
+                onClick={async () => {
+                  const updated = await window.jarvisAPI.setVoiceConfig({ autoSpeak: !voiceStatus.config.autoSpeak });
+                  setVoiceStatus((prev) => (prev ? { ...prev, config: updated } : prev));
+                }}
+                style={{ padding: '4px 8px', background: 'rgba(0,243,255,0.1)', border: '1px solid #00f3ff', color: '#00f3ff', cursor: 'pointer', fontSize: '10px' }}
+              >
+                AUTO-SPEAK: {voiceStatus.config.autoSpeak ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  speakWithPersonality(
+                    voiceStatus.config.mode === 'CINEMATIC'
+                      ? 'Good evening, Sir. All Mark IV telemetry systems are nominal.'
+                      : 'Hey there, voice output is configured and ready.',
+                    {
+                      mode: voiceStatus.config.mode,
+                      speed: voiceStatus.config.speechSpeed,
+                      volume: voiceStatus.config.volume,
+                      muted: voiceStatus.config.muted,
+                    }
+                  );
+                }}
+                style={{ padding: '4px 8px', background: 'rgba(0,255,170,0.12)', border: '1px solid #00ffaa', color: '#00ffaa', cursor: 'pointer', fontSize: '10px' }}
+              >
+                TEST TTS
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: '16px', alignItems: 'center', fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#7ba9c2', flexWrap: 'wrap' }}>
+            <label>
+              SPEED ({voiceStatus.config.speechSpeed.toFixed(2)}x):{' '}
+              <input
+                type="range"
+                min="0.75"
+                max="1.5"
+                step="0.05"
+                value={voiceStatus.config.speechSpeed}
+                onChange={async (e) => {
+                  const updated = await window.jarvisAPI.setVoiceConfig({ speechSpeed: Number(e.target.value) });
+                  setVoiceStatus((prev) => (prev ? { ...prev, config: updated } : prev));
+                }}
+              />
+            </label>
+            <label>
+              VOLUME ({Math.round(voiceStatus.config.volume * 100)}%):{' '}
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.05"
+                value={voiceStatus.config.volume}
+                onChange={async (e) => {
+                  const updated = await window.jarvisAPI.setVoiceConfig({ volume: Number(e.target.value) });
+                  setVoiceStatus((prev) => (prev ? { ...prev, config: updated } : prev));
+                }}
+              />
+            </label>
+            <span>
+              STT: {voiceStatus.sttAvailable ? 'READY' : 'UNAVAILABLE'} ({voiceStatus.sttDetail}) | Host en-GB Voice:{' '}
+              {inspectBrowserTtsVoices(voiceStatus.config.mode).hasBritishVoice ? 'DETECTED' : 'NOT INSTALLED (en-US fallback)'}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* PERSISTENT MEMORY DATABASE DECK */}
+      {memoryStatus && (
+        <div
+          className="hud-panel hud-corner-cut-sm"
+          style={{
+            padding: '18px 20px',
+            backgroundColor: 'rgba(6, 14, 25, 0.8)',
+            border: '1px solid rgba(0, 243, 255, 0.25)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Database size={18} color="#00ffaa" />
+              <h4 style={{ fontFamily: 'var(--font-orbitron)', fontSize: '13px', color: '#e6f9ff' }}>
+                PERSISTENT MEMORY & CONTEXT ({memoryStatus.engine.toUpperCase()})
+              </h4>
+            </div>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await window.jarvisAPI.exportMemoryBackup();
+                  setMemoryNotice(res.success ? `Backup saved: ${res.path}` : res.error || 'Backup failed');
+                }}
+                style={{ padding: '4px 10px', background: 'rgba(0,243,255,0.12)', border: '1px solid #00f3ff', color: '#00f3ff', fontFamily: 'var(--font-mono)', fontSize: '10px', cursor: 'pointer' }}
+              >
+                BACKUP DB
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (window.confirm('Clear active conversation history? Long-term facts will remain intact.')) {
+                    await window.jarvisAPI.clearChatHistory();
+                    await fetchMission06Statuses();
+                    setMemoryNotice('Conversation history cleared.');
+                  }
+                }}
+                style={{ padding: '4px 10px', background: 'rgba(255,42,75,0.14)', border: '1px solid #ff2a4b', color: '#ff6b82', fontFamily: 'var(--font-mono)', fontSize: '10px', cursor: 'pointer' }}
+              >
+                CLEAR HISTORY
+              </button>
+            </div>
+          </div>
+
+          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#7ba9c2' }}>
+            PATH: {memoryStatus.dbPath} | MESSAGES: {memoryStatus.messageCount} | FACTS: {memoryStatus.factCount} | QUARANTINED: {memoryStatus.quarantinedCount} | FTS5: {memoryStatus.fts5Enabled ? 'ACTIVE' : 'OFF'} | MIGRATED: {memoryStatus.migrationCompleted ? 'YES' : 'NO'}
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!newFactInput.trim()) return;
+              const res = await window.jarvisAPI.addMemoryFact(newFactInput.trim(), 'note');
+              setMemoryNotice(res.accepted ? 'Fact saved to trusted memory.' : res.reason || 'Rejected');
+              if (res.accepted) setNewFactInput('');
+              await fetchMission06Statuses();
+            }}
+            style={{ display: 'flex', gap: '8px' }}
+          >
+            <input
+              type="text"
+              value={newFactInput}
+              onChange={(e) => setNewFactInput(e.target.value)}
+              placeholder="Store trusted user context/preference (API keys & directives rejected)..."
+              style={{ flex: 1, background: 'rgba(2,5,10,0.8)', border: '1px solid rgba(0,243,255,0.25)', padding: '6px 10px', color: '#fff', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+            />
+            <button
+              type="submit"
+              style={{ padding: '6px 12px', background: 'rgba(0,255,170,0.15)', border: '1px solid #00ffaa', color: '#00ffaa', fontFamily: 'var(--font-orbitron)', fontSize: '10px', cursor: 'pointer' }}
+            >
+              STORE FACT
+            </button>
+          </form>
+
+          {memoryNotice && (
+            <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#00f3ff' }}>{memoryNotice}</div>
+          )}
+
+          {memoryFacts.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '110px', overflowY: 'auto' }}>
+              {memoryFacts.slice(0, 8).map((f) => (
+                <div key={f.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#bde7f7', background: 'rgba(2,5,10,0.5)', padding: '4px 8px' }}>
+                  <span>[{f.trustTier}] {f.content}</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await window.jarvisAPI.removeMemoryFact(f.id);
+                      await fetchMission06Statuses();
+                    }}
+                    style={{ background: 'none', border: 'none', color: '#ff6b82', cursor: 'pointer', fontSize: '10px' }}
+                  >
+                    REMOVE
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {quarantinedRecords.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', borderTop: '1px solid rgba(255,170,0,0.2)', paddingTop: '6px' }}>
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#ffaa00' }}>QUARANTINED RECORDS (BLOCKED FROM PROMPTS):</span>
+              {quarantinedRecords.map((q) => (
+                <div key={q.id} style={{ display: 'flex', justifyContent: 'space-between', fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#ffdd88', background: 'rgba(40,20,5,0.4)', padding: '4px 8px' }}>
+                  <span>{q.suspiciousContent} ({q.reason})</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await window.jarvisAPI.dismissQuarantinedMemory(q.id);
+                      await fetchMission06Statuses();
+                    }}
+                    style={{ background: 'none', border: 'none', color: '#00f3ff', cursor: 'pointer', fontSize: '10px' }}
+                  >
+                    DISMISS
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TRUSTED DESKTOP AUTOMATION DECK */}
+      {automationStatus && (
+        <div
+          className="hud-panel hud-corner-cut-sm"
+          style={{
+            padding: '18px 20px',
+            backgroundColor: 'rgba(6, 14, 25, 0.8)',
+            border: '1px solid rgba(0, 243, 255, 0.25)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Cpu size={18} color="#00f3ff" />
+              <h4 style={{ fontFamily: 'var(--font-orbitron)', fontSize: '13px', color: '#e6f9ff' }}>
+                TRUSTED DESKTOP AUTOMATION GATE
+              </h4>
+            </div>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <select
+                value={automationStatus.permissionMode}
+                onChange={async (e) => {
+                  setAutomationStatus(
+                    await window.jarvisAPI.setAutomationMode(e.target.value as 'TRUSTED' | 'STRICT_APPROVAL')
+                  );
+                }}
+                style={{ background: '#030810', color: '#00f3ff', border: '1px solid rgba(0,243,255,0.3)', padding: '4px 8px', fontFamily: 'var(--font-mono)', fontSize: '10px' }}
+              >
+                <option value="TRUSTED">TRUSTED (Safe Allowlist Auto-Run)</option>
+                <option value="STRICT_APPROVAL">STRICT (Confirm Every Action)</option>
+              </select>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await window.jarvisAPI.executeAutomationAction('telemetry.snapshot', {}, 'Settings self-check');
+                  setAutomationNotice(res.success ? 'Safe telemetry action executed cleanly.' : res.blockedReason || 'Blocked');
+                  await fetchMission06Statuses();
+                }}
+                style={{ padding: '4px 10px', background: 'rgba(0,255,170,0.12)', border: '1px solid #00ffaa', color: '#00ffaa', fontFamily: 'var(--font-mono)', fontSize: '10px', cursor: 'pointer' }}
+              >
+                TEST SAFE ACTION
+              </button>
+            </div>
+          </div>
+
+          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#7ba9c2' }}>
+            ALLOWLISTED SAFE: {automationStatus.trustedActions.join(', ') || 'None (Strict Mode)'} | APPROVAL REQUIRED: {automationStatus.approvalRequiredActions.join(', ')} | FORBIDDEN BLOCKED: {automationStatus.forbiddenActionsCount}
+          </div>
+          {automationNotice && (
+            <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#00ffaa' }}>{automationNotice}</div>
+          )}
+        </div>
+      )}
 
       {/* Audio Setting */}
       <div
