@@ -105,6 +105,8 @@ export const CoreStatusGreeting: React.FC<CoreStatusGreetingProps> = ({ state })
                 ? '#ffaa00'
                 : state === 'speaking'
                 ? '#00f3ff'
+                : state === 'error'
+                ? '#ff2a4b'
                 : '#78c6e0',
           }}
         >

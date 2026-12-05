@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { ChatMessage, CoreVisualState } from '@shared/types';
+import type { ChatMessage, CoreVisualState, StreamLifecycleState } from '@shared/types';
+import { Square } from 'lucide-react';
 import { ArcReactorCore } from '../core/ArcReactorCore';
 import { CoreStatusGreeting } from '../core/CoreStatusGreeting';
 import { QuickActionChips } from './QuickActionChips';
@@ -8,8 +9,11 @@ import { MessageBubble } from './MessageBubble';
 interface ChatInterfaceProps {
   messages: ChatMessage[];
   coreState: CoreVisualState;
+  streamState?: StreamLifecycleState;
+  activeStreamProvider?: string;
   onCoreClick: () => void;
   onSelectAction: (command: string) => void;
+  onCancelStream?: () => void;
 }
 
 const PROCESSING_STATUSES = [
@@ -22,10 +26,14 @@ const PROCESSING_STATUSES = [
 export const ChatInterface: React.FC<ChatInterfaceProps> = ({
   messages,
   coreState,
+  streamState = 'IDLE',
+  activeStreamProvider,
   onCoreClick,
   onSelectAction,
+  onCancelStream,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
   const [statusIdx, setStatusIdx] = useState(0);
 
   useEffect(() => {
@@ -36,8 +44,14 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
     return () => clearInterval(interval);
   }, [coreState]);
 
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+  };
+
   useEffect(() => {
-    if (scrollRef.current) {
+    if (scrollRef.current && isNearBottomRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [messages, coreState]);
@@ -59,6 +73,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
       {/* Scrollable Center Container */}
       <div
         ref={scrollRef}
+        onScroll={handleScroll}
         style={{
           flex: 1,
           overflowY: 'auto',
@@ -113,7 +128,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
             <MessageBubble key={msg.id} message={msg} />
           ))}
 
-          {coreState === 'processing' && (
+          {(coreState === 'processing' || streamState === 'CONNECTING' || streamState === 'STREAMING') && (
             <div
               style={{
                 display: 'flex',
@@ -141,8 +156,35 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                 }}
               />
               <span style={{ letterSpacing: '1px' }}>
-                {PROCESSING_STATUSES[statusIdx]}
+                {streamState === 'STREAMING'
+                  ? `STREAMING RESPONSE${activeStreamProvider ? ` // ${activeStreamProvider.toUpperCase()}` : ''}...`
+                  : streamState === 'CONNECTING'
+                  ? `CONNECTING TO ${activeStreamProvider ? activeStreamProvider.toUpperCase() : 'NEURAL UPLINK'}...`
+                  : PROCESSING_STATUSES[statusIdx]}
               </span>
+              {onCancelStream && (streamState === 'CONNECTING' || streamState === 'STREAMING') && (
+                <button
+                  type="button"
+                  onClick={onCancelStream}
+                  style={{
+                    marginLeft: '8px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    padding: '2px 8px',
+                    borderRadius: '3px',
+                    backgroundColor: 'rgba(255, 42, 75, 0.16)',
+                    border: '1px solid rgba(255, 42, 75, 0.45)',
+                    color: '#ff6b82',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '10px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Square size={9} />
+                  <span>STOP</span>
+                </button>
+              )}
             </div>
           )}
         </div>

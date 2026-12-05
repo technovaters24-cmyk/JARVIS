@@ -1,4 +1,4 @@
-import type { IAIProvider, ConversationTurn, ProviderExecutionResult } from './types';
+import type { IAIProvider, ConversationTurn, ProviderExecutionResult, StreamCallbacks } from './types';
 import type { LocalBackendHealth, TestProviderResult } from '../../../shared/types';
 import type { ILocalInferenceBackend, LocalChatMessage } from '../localBackend/types';
 
@@ -64,6 +64,64 @@ export class LocalAIProvider implements IAIProvider {
       rawError: res.error?.rawError || res.error?.message,
       content: res.content,
       subsystems: [`LOCAL_${code || 'UNAVAILABLE'}`],
+    };
+  }
+
+  public async streamResponse(
+    _apiKey: string,
+    model: string,
+    systemPrompt: string,
+    history: ConversationTurn[],
+    userMessage: string,
+    callbacks: StreamCallbacks
+  ): Promise<ProviderExecutionResult> {
+    const messages: LocalChatMessage[] = [{ role: 'system', content: systemPrompt }];
+    for (const turn of history.slice(-10)) {
+      messages.push({
+        role: turn.role === 'model' ? 'assistant' : 'user',
+        content: turn.text,
+      });
+    }
+    messages.push({ role: 'user', content: userMessage });
+
+    let fullText = '';
+    for await (const chunk of this.backend.streamGenerate({
+      messages,
+      model: model?.trim() || this.defaultModel,
+      temperature: 0.7,
+      maxTokens: 1024,
+      signal: callbacks.signal,
+    })) {
+      if (chunk.error) {
+        return {
+          success: false,
+          statusCode: chunk.error.statusCode,
+          isTemporaryServerError: chunk.error.retryable,
+          isAuthError: chunk.error.code === 'AUTH_ERROR',
+          rawError: chunk.error.rawError || chunk.error.message,
+          content: fullText || chunk.error.message,
+          subsystems: [`LOCAL_${chunk.error.code}`],
+        };
+      }
+      if (chunk.delta) {
+        fullText += chunk.delta;
+        callbacks.onDelta(chunk.delta);
+      }
+    }
+
+    if (callbacks.signal?.aborted) {
+      return {
+        success: false,
+        content: fullText || 'Stream cancelled by operator.',
+        subsystems: ['STREAM_CANCELLED'],
+      };
+    }
+
+    return {
+      success: true,
+      statusCode: 200,
+      content: fullText.trim() || 'Directive acknowledged, Sir.',
+      subsystems: ['LOCAL_INFERENCE_ENGINE', `BACKEND_${this.backend.kind.toUpperCase()}`, 'STREAM_ACTIVE'],
     };
   }
 

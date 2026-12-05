@@ -38,7 +38,31 @@ export interface SystemTelemetry {
   timestamp: number;
 }
 
-export type CoreVisualState = 'idle' | 'listening' | 'processing' | 'speaking';
+export type CoreVisualState = 'idle' | 'listening' | 'processing' | 'speaking' | 'error';
+
+export type StreamLifecycleState =
+  | 'IDLE'
+  | 'CONNECTING'
+  | 'STREAMING'
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | 'FAILED';
+
+export interface ChatStreamEvent {
+  requestId: string;
+  type: 'start' | 'delta' | 'complete' | 'cancelled' | 'error';
+  state: StreamLifecycleState;
+  delta?: string;
+  message?: ChatMessage;
+  provider?: string;
+  modelUsed?: string;
+  failoverOccurred?: boolean;
+  error?: {
+    code: string;
+    message: string;
+    provider?: string;
+  };
+}
 
 export interface ChatMessage {
   id: string;
@@ -148,6 +172,9 @@ export interface JarvisAPI {
 
   // AI Assistant Operations
   sendMessage: (text: string) => Promise<ChatMessage>;
+  sendMessageStream: (requestId: string, text: string) => Promise<{ accepted: boolean; requestId: string; error?: string }>;
+  cancelMessageStream: (requestId: string) => Promise<boolean>;
+  onChatStreamEvent: (callback: (event: ChatStreamEvent) => void) => () => void;
   clearChatHistory: () => Promise<void>;
   getChatHistory: () => Promise<ChatMessage[]>;
   runDiagnostic: () => Promise<DiagnosticResult[]>;

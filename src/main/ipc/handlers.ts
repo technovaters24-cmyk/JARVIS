@@ -52,6 +52,27 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
     return await chatService.handleUserMessage(cleanText);
   });
 
+  ipcMain.handle(IPC_CHANNELS.CHAT_STREAM_START, async (event, requestId: unknown, text: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 128) {
+      throw new Error('Invalid stream requestId.');
+    }
+    const cleanText = validateChatInput(text);
+    return await chatService.handleUserMessageStream(requestId, cleanText, (streamEvent) => {
+      if (!mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC_CHANNELS.CHAT_STREAM_EVENT, streamEvent);
+      }
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CHAT_STREAM_CANCEL, (event, requestId: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    if (typeof requestId !== 'string' || !requestId.trim()) {
+      return false;
+    }
+    return chatService.cancelStream(requestId.trim());
+  });
+
   ipcMain.handle(IPC_CHANNELS.CHAT_CLEAR, (event) => {
     assertTrustedIpcSender(event, mainWindow);
     chatService.clearHistory();
@@ -150,5 +171,6 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
 
   mainWindow.on('closed', () => {
     clearInterval(telemetryInterval);
+    chatService.cancelAllStreams();
   });
 }

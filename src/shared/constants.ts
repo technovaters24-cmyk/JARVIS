@@ -11,6 +11,9 @@ export const IPC_CHANNELS = {
   TELEMETRY_STREAM: 'jarvis:telemetry:stream',
   
   CHAT_SEND: 'jarvis:chat:send',
+  CHAT_STREAM_START: 'jarvis:chat:stream-start',
+  CHAT_STREAM_CANCEL: 'jarvis:chat:stream-cancel',
+  CHAT_STREAM_EVENT: 'jarvis:chat:stream-event',
   CHAT_CLEAR: 'jarvis:chat:clear',
   CHAT_GET_HISTORY: 'jarvis:chat:get-history',
   DIAGNOSTIC_RUN: 'jarvis:diagnostic:run',

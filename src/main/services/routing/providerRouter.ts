@@ -36,6 +36,16 @@ export interface RouteOptions {
   allowFallback?: boolean;
 }
 
+export interface StreamRouteOptions extends RouteOptions {
+  signal?: AbortSignal;
+  onStart?: (meta: { provider: AIProviderId; providerName: string; modelUsed: string; failoverOccurred: boolean }) => void;
+  onDelta: (delta: string) => void;
+}
+
+export interface StreamAIResponse extends AIResponse {
+  cancelled?: boolean;
+}
+
 /**
  * Pure, testable provider selection and explicit fallback router supporting Gemini, Groq, and Local backends.
  */
@@ -338,6 +348,281 @@ export class ProviderRouter {
           : primaryResult.isTemporaryServerError
           ? 'TRANSIENT_FAILURE'
           : 'PROVIDER_ERROR',
+        message: primaryResult.content,
+        provider: primaryId,
+        statusCode: primaryResult.statusCode,
+      },
+    };
+  }
+
+  private async executeProviderStream(
+    provider: IAIProvider,
+    credential: string,
+    model: string,
+    systemPrompt: string,
+    history: ConversationTurn[],
+    userMessage: string,
+    signal: AbortSignal | undefined,
+    onDelta: (delta: string) => void
+  ): Promise<{ result: ProviderExecutionResult; emittedDelta: boolean }> {
+    let emittedDelta = false;
+    const wrappedOnDelta = (delta: string) => {
+      if (delta.length > 0) {
+        emittedDelta = true;
+        onDelta(delta);
+      }
+    };
+
+    if (provider.streamResponse) {
+      const result = await provider.streamResponse(
+        credential,
+        model,
+        systemPrompt,
+        history,
+        userMessage,
+        { signal, onDelta: wrappedOnDelta }
+      );
+      return { result, emittedDelta };
+    }
+
+    const result = await provider.generateResponse(
+      credential,
+      model,
+      systemPrompt,
+      history,
+      userMessage
+    );
+    if (result.success && result.content && !signal?.aborted) {
+      wrappedOnDelta(result.content);
+    }
+    return { result, emittedDelta };
+  }
+
+  public async routeAndStream(
+    history: ConversationTurn[],
+    userMessage: string,
+    options: StreamRouteOptions
+  ): Promise<StreamAIResponse> {
+    const startTime = performance.now();
+    const config = this.deps.getConfig();
+    const systemPrompt = this.deps.getSystemPrompt();
+
+    const primaryId: AIProviderId = options.explicitProvider ?? config.primaryProvider ?? 'gemini';
+    const allowFallback =
+      options.explicitProvider !== undefined
+        ? Boolean(options.allowFallback)
+        : config.autoFailover;
+    const backupId: AIProviderId | 'none' = options.explicitProvider
+      ? options.allowFallback
+        ? config.backupProvider
+        : 'none'
+      : config.backupProvider;
+
+    const primaryProvider = this.getProvider(primaryId);
+    const primaryModel = this.getModelForProvider(primaryId, config);
+    const primaryReadiness = this.getProviderCredentialOrReadiness(primaryId, config);
+    const attemptedProviders: AIProviderId[] = [];
+
+    if (!primaryReadiness.ready) {
+      const fallbackCheck = this.canFallbackToBackup(primaryId, backupId, config, allowFallback);
+      if (fallbackCheck.allowed && backupId !== 'none') {
+        const backupReadiness = this.getProviderCredentialOrReadiness(backupId, config);
+        if (backupReadiness.ready) {
+          const backupProvider = this.getProvider(backupId);
+          const backupModel = this.getModelForProvider(backupId, config);
+          attemptedProviders.push(primaryId, backupId);
+          options.onStart?.({
+            provider: backupId,
+            providerName: backupProvider.displayName,
+            modelUsed: backupModel,
+            failoverOccurred: true,
+          });
+          const { result: backupResult } = await this.executeProviderStream(
+            backupProvider,
+            backupReadiness.credential,
+            backupModel,
+            systemPrompt,
+            history,
+            userMessage,
+            options.signal,
+            options.onDelta
+          );
+          const latencyMs = Math.round(performance.now() - startTime);
+          if (options.signal?.aborted) {
+            return {
+              success: false,
+              cancelled: true,
+              content: backupResult.content,
+              latencyMs,
+              provider: backupId,
+              providerName: backupProvider.displayName,
+              modelUsed: backupModel,
+              failoverOccurred: true,
+              primaryAttempted: primaryId,
+              attemptedProviders,
+            };
+          }
+          if (backupResult.success) {
+            return {
+              success: true,
+              content: backupResult.content,
+              latencyMs,
+              provider: backupId,
+              providerName: backupProvider.displayName,
+              modelUsed: backupModel,
+              failoverOccurred: true,
+              primaryAttempted: primaryId,
+              primaryError: primaryReadiness.reason,
+              routingReason: 'explicit_fallback_primary_unready',
+              attemptedProviders,
+              subsystems: ['AUTOMATIC_FAILOVER_ENGAGED', ...(backupResult.subsystems || [])],
+            };
+          }
+        }
+      }
+
+      const latencyMs = Math.round(performance.now() - startTime);
+      return {
+        success: false,
+        provider: primaryId === 'local' ? 'local' : 'offline_heuristic',
+        providerName: primaryId === 'local' ? primaryProvider.displayName : 'Auxiliary Heuristics',
+        modelUsed: primaryId === 'local' ? primaryModel : 'none',
+        content: `Sir, ${primaryProvider.displayName} is unavailable (${primaryReadiness.reason}).`,
+        latencyMs,
+        routingReason: fallbackCheck.blockedReason || 'primary_unconfigured',
+        attemptedProviders: [primaryId],
+        structuredError: {
+          code: primaryReadiness.code || 'PROVIDER_UNAVAILABLE',
+          message: primaryReadiness.reason || 'Primary provider unavailable.',
+          provider: primaryId,
+        },
+      };
+    }
+
+    attemptedProviders.push(primaryId);
+    options.onStart?.({
+      provider: primaryId,
+      providerName: primaryProvider.displayName,
+      modelUsed: primaryModel,
+      failoverOccurred: false,
+    });
+
+    const { result: primaryResult, emittedDelta } = await this.executeProviderStream(
+      primaryProvider,
+      primaryReadiness.credential,
+      primaryModel,
+      systemPrompt,
+      history,
+      userMessage,
+      options.signal,
+      options.onDelta
+    );
+
+    if (options.signal?.aborted) {
+      return {
+        success: false,
+        cancelled: true,
+        content: primaryResult.content,
+        latencyMs: Math.round(performance.now() - startTime),
+        provider: primaryId,
+        providerName: primaryProvider.displayName,
+        modelUsed: primaryModel,
+        attemptedProviders,
+        subsystems: ['STREAM_CANCELLED'],
+      };
+    }
+
+    if (primaryResult.success) {
+      return {
+        success: true,
+        content: primaryResult.content,
+        latencyMs: Math.round(performance.now() - startTime),
+        provider: primaryId,
+        providerName: primaryProvider.displayName,
+        modelUsed: primaryModel,
+        failoverOccurred: false,
+        routingReason: 'primary_stream',
+        attemptedProviders,
+        subsystems: primaryResult.subsystems,
+      };
+    }
+
+    // Failover only if zero tokens were emitted so two providers never stitch partial outputs
+    const fallbackCheck = this.canFallbackToBackup(primaryId, backupId, config, allowFallback);
+    if (
+      !emittedDelta &&
+      fallbackCheck.allowed &&
+      backupId !== 'none' &&
+      this.isFailoverTrigger(primaryId, primaryResult)
+    ) {
+      const backupReadiness = this.getProviderCredentialOrReadiness(backupId, config);
+      if (backupReadiness.ready) {
+        const backupProvider = this.getProvider(backupId);
+        const backupModel = this.getModelForProvider(backupId, config);
+        attemptedProviders.push(backupId);
+        options.onStart?.({
+          provider: backupId,
+          providerName: backupProvider.displayName,
+          modelUsed: backupModel,
+          failoverOccurred: true,
+        });
+        const { result: backupResult } = await this.executeProviderStream(
+          backupProvider,
+          backupReadiness.credential,
+          backupModel,
+          systemPrompt,
+          history,
+          userMessage,
+          options.signal,
+          options.onDelta
+        );
+        const latencyMs = Math.round(performance.now() - startTime);
+        if (options.signal?.aborted) {
+          return {
+            success: false,
+            cancelled: true,
+            content: backupResult.content,
+            latencyMs,
+            provider: backupId,
+            providerName: backupProvider.displayName,
+            modelUsed: backupModel,
+            failoverOccurred: true,
+            primaryAttempted: primaryId,
+            attemptedProviders,
+          };
+        }
+        if (backupResult.success) {
+          return {
+            success: true,
+            content: backupResult.content,
+            latencyMs,
+            provider: backupId,
+            providerName: backupProvider.displayName,
+            modelUsed: backupModel,
+            failoverOccurred: true,
+            primaryAttempted: primaryId,
+            primaryError: primaryResult.content,
+            routingReason: 'explicit_fallback_after_primary_failure',
+            attemptedProviders,
+            subsystems: ['AUTOMATIC_FAILOVER_ENGAGED', ...(backupResult.subsystems || [])],
+          };
+        }
+      }
+    }
+
+    return {
+      success: false,
+      content: primaryResult.content,
+      latencyMs: Math.round(performance.now() - startTime),
+      provider: primaryId,
+      providerName: primaryProvider.displayName,
+      modelUsed: primaryModel,
+      failoverOccurred: false,
+      routingReason: fallbackCheck.blockedReason || 'primary_stream_failed',
+      attemptedProviders,
+      subsystems: primaryResult.subsystems || ['STREAM_ERROR'],
+      structuredError: {
+        code: primaryResult.isQuotaError ? 'QUOTA_EXCEEDED' : 'STREAM_ERROR',
         message: primaryResult.content,
         provider: primaryId,
         statusCode: primaryResult.statusCode,

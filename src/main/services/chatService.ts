@@ -5,13 +5,14 @@ import { systemService } from './systemService';
 import { aiProviderManager } from './aiProviderManager';
 import { JsonMemoryStore, type IMemoryStore } from './memory';
 import type { ConversationTurn } from './providers/types';
-import type { ChatMessage } from '../../shared/types';
+import type { ChatMessage, ChatStreamEvent } from '../../shared/types';
 
 class ChatService {
   private history: ConversationTurn[] = [];
   private savedMessages: ChatMessage[] = [];
   private loaded = false;
   private memoryStore: IMemoryStore | null = null;
+  private readonly activeStreams = new Map<string, AbortController>();
 
   public getMemoryStore(): IMemoryStore {
     if (!this.memoryStore) {
@@ -202,6 +203,182 @@ class ChatService {
     this.persistToDisk();
 
     return replyMsg;
+  }
+
+  public cancelStream(requestId: string): boolean {
+    const controller = this.activeStreams.get(requestId);
+    if (!controller) return false;
+    controller.abort();
+    return true;
+  }
+
+  public cancelAllStreams(): void {
+    for (const controller of this.activeStreams.values()) {
+      controller.abort();
+    }
+    this.activeStreams.clear();
+  }
+
+  public async handleUserMessageStream(
+    requestId: string,
+    input: string,
+    emitEvent: (event: ChatStreamEvent) => void
+  ): Promise<{ accepted: boolean; requestId: string; error?: string }> {
+    const cleanId = requestId.trim();
+    if (!cleanId) {
+      return { accepted: false, requestId, error: 'Invalid stream requestId.' };
+    }
+    if (this.activeStreams.has(cleanId)) {
+      return { accepted: false, requestId: cleanId, error: `Duplicate active stream requestId '${cleanId}'.` };
+    }
+
+    const cleanText = input.trim();
+    const lower = cleanText.toLowerCase();
+
+    // Local slash commands respond immediately without external streaming
+    if (
+      lower === '/clear' ||
+      lower === 'clear' ||
+      lower === '/purge' ||
+      lower === '/help' ||
+      lower === 'help' ||
+      lower === '/diag' ||
+      lower === '/diagnostics'
+    ) {
+      const reply = await this.handleUserMessage(cleanText);
+      emitEvent({
+        requestId: cleanId,
+        type: 'complete',
+        state: 'COMPLETED',
+        message: reply,
+        provider: reply.metadata?.provider,
+        modelUsed: reply.metadata?.modelUsed,
+      });
+      return { accepted: true, requestId: cleanId };
+    }
+
+    const controller = new AbortController();
+    this.activeStreams.set(cleanId, controller);
+
+    const userMsg: ChatMessage = {
+      id: `user-${Date.now()}`,
+      sender: 'user',
+      content: cleanText,
+      timestamp: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+    };
+    if (!this.loaded) {
+      this.loadFromDisk();
+    }
+    this.savedMessages.push(userMsg);
+
+    // Run async stream lifecycle without blocking the IPC invoke return
+    void (async () => {
+      try {
+        const result = await aiProviderManager.streamResponse(this.history, cleanText, {
+          signal: controller.signal,
+          onStart: (meta) => {
+            emitEvent({
+              requestId: cleanId,
+              type: 'start',
+              state: 'CONNECTING',
+              provider: meta.providerName,
+              modelUsed: meta.modelUsed,
+              failoverOccurred: meta.failoverOccurred,
+            });
+          },
+          onDelta: (delta) => {
+            emitEvent({
+              requestId: cleanId,
+              type: 'delta',
+              state: 'STREAMING',
+              delta,
+            });
+          },
+        });
+
+        if (result.cancelled) {
+          this.persistToDisk();
+          emitEvent({
+            requestId: cleanId,
+            type: 'cancelled',
+            state: 'CANCELLED',
+            provider: result.providerName,
+            modelUsed: result.modelUsed,
+          });
+          return;
+        }
+
+        if (result.success) {
+          this.history.push({ role: 'user', text: cleanText });
+          this.history.push({ role: 'model', text: result.content });
+          if (this.history.length > 16) {
+            this.history = this.history.slice(-16);
+          }
+        }
+
+        const replyMsg: ChatMessage = {
+          id: `jarvis-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+          sender: 'jarvis',
+          content: result.content,
+          timestamp: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          type: result.success ? 'text' : 'warning',
+          metadata: {
+            confidenceScore: result.success ? 0.992 : 0.75,
+            executionTimeMs: result.latencyMs,
+            affectedSubsystems: result.subsystems || ['NEURAL_CORE'],
+            provider: result.providerName,
+            modelUsed: result.modelUsed,
+            failoverOccurred: result.failoverOccurred,
+            primaryError: result.primaryError,
+            routingReason: result.routingReason,
+            attemptedProviders: result.attemptedProviders,
+          },
+        };
+
+        this.savedMessages.push(replyMsg);
+        this.persistToDisk();
+
+        if (result.success) {
+          emitEvent({
+            requestId: cleanId,
+            type: 'complete',
+            state: 'COMPLETED',
+            message: replyMsg,
+            provider: result.providerName,
+            modelUsed: result.modelUsed,
+            failoverOccurred: result.failoverOccurred,
+          });
+        } else {
+          emitEvent({
+            requestId: cleanId,
+            type: 'error',
+            state: 'FAILED',
+            message: replyMsg,
+            provider: result.providerName,
+            modelUsed: result.modelUsed,
+            error: {
+              code: result.structuredError?.code || 'STREAM_ERROR',
+              message: result.content,
+              provider: result.providerName,
+            },
+          });
+        }
+      } catch (err: any) {
+        emitEvent({
+          requestId: cleanId,
+          type: 'error',
+          state: 'FAILED',
+          error: {
+            code: 'STREAM_EXCEPTION',
+            message: err?.message || 'Unexpected streaming error',
+          },
+        });
+      } finally {
+        this.activeStreams.delete(cleanId);
+      }
+    })();
+
+    return { accepted: true, requestId: cleanId };
   }
 }
 

@@ -1,5 +1,11 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import type { SystemTelemetry, ChatMessage, CoreVisualState, DiagnosticResult } from '@shared/types';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import type {
+  SystemTelemetry,
+  ChatMessage,
+  CoreVisualState,
+  DiagnosticResult,
+  StreamLifecycleState,
+} from '@shared/types';
 import { TitleBar } from './components/common/TitleBar';
 import { LeftSidebar, type NavView } from './components/sidebar/LeftSidebar';
 import { ChatInterface } from './components/chat/ChatInterface';
@@ -18,9 +24,14 @@ export const App: React.FC = () => {
   // Navigation View
   const [currentView, setCurrentView] = useState<NavView>('chat');
 
-  // Core Visual State: 'idle' | 'listening' | 'processing' | 'speaking'
+  // Core Visual State: 'idle' | 'listening' | 'processing' | 'speaking' | 'error'
   const [coreState, setCoreState] = useState<CoreVisualState>('idle');
   const [isVoiceActive, setIsVoiceActive] = useState<boolean>(false);
+  const [streamState, setStreamState] = useState<StreamLifecycleState>('IDLE');
+  const [activeStreamProvider, setActiveStreamProvider] = useState<string | undefined>(undefined);
+  const activeStreamRef = useRef<{ requestId: string; messageId: string } | null>(null);
+  const deltaBufferRef = useRef<string>('');
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // System Telemetry
   const [telemetry, setTelemetry] = useState<SystemTelemetry | null>(null);
@@ -75,16 +86,146 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Handle User Message Dispatch
+  const flushBufferedDeltas = useCallback(() => {
+    if (flushTimerRef.current) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const active = activeStreamRef.current;
+    const chunk = deltaBufferRef.current;
+    if (!active || !chunk) return;
+    deltaBufferRef.current = '';
+    setMessages((prev) =>
+      prev.map((m) => (m.id === active.messageId ? { ...m, content: `${m.content}${chunk}` } : m))
+    );
+  }, []);
+
+  // Subscribe to streaming chat events with unmount cleanup
+  useEffect(() => {
+    if (!window.jarvisAPI?.onChatStreamEvent) return;
+    const unsubscribe = window.jarvisAPI.onChatStreamEvent((ev) => {
+      const active = activeStreamRef.current;
+      if (!active || active.requestId !== ev.requestId) return;
+
+      if (ev.type === 'start') {
+        setStreamState('CONNECTING');
+        setActiveStreamProvider(ev.provider);
+        setCoreState('processing');
+        return;
+      }
+
+      if (ev.type === 'delta' && ev.delta) {
+        setStreamState('STREAMING');
+        deltaBufferRef.current += ev.delta;
+        if (!flushTimerRef.current) {
+          flushTimerRef.current = setTimeout(flushBufferedDeltas, 40);
+        }
+        return;
+      }
+
+      if (ev.type === 'complete' || ev.type === 'cancelled' || ev.type === 'error') {
+        flushBufferedDeltas();
+        const finalMsg = ev.message;
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== active.messageId) return m;
+            if (finalMsg) {
+              return { ...finalMsg, id: active.messageId };
+            }
+            if (ev.type === 'cancelled') {
+              return {
+                ...m,
+                content: m.content ? `${m.content}\n\n_[Stream cancelled by operator]_` : '_[Stream cancelled by operator]_',
+                type: 'warning',
+              };
+            }
+            return {
+              ...m,
+              content: ev.error?.message || 'Neural stream failed.',
+              type: 'warning',
+            };
+          })
+        );
+        activeStreamRef.current = null;
+        setStreamState(ev.state);
+        setActiveStreamProvider(undefined);
+        if (ev.type === 'complete') {
+          soundFx.playMessageChime();
+          setCoreState('idle');
+        } else if (ev.type === 'error') {
+          setCoreState('error');
+          setTimeout(() => setCoreState('idle'), 2000);
+        } else {
+          setCoreState('idle');
+        }
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+    };
+  }, [flushBufferedDeltas]);
+
+  const handleCancelStream = useCallback(() => {
+    const active = activeStreamRef.current;
+    if (!active) return;
+    window.jarvisAPI?.cancelMessageStream?.(active.requestId).catch(() => {});
+  }, []);
+
+  // Handle User Message Dispatch (Streaming-first with request/response fallback)
   const handleSendMessage = useCallback(async (text: string) => {
     if (!text.trim()) return;
 
+    const nowTime = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
       sender: 'user',
       content: text,
-      timestamp: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      timestamp: nowTime,
     };
+
+    if (window.jarvisAPI?.sendMessageStream && window.jarvisAPI?.onChatStreamEvent) {
+      const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const placeholderId = `jarvis-stream-${requestId}`;
+      const placeholderMsg: ChatMessage = {
+        id: placeholderId,
+        sender: 'jarvis',
+        content: '',
+        timestamp: nowTime,
+        type: 'text',
+      };
+
+      activeStreamRef.current = { requestId, messageId: placeholderId };
+      deltaBufferRef.current = '';
+      setStreamState('CONNECTING');
+      setCoreState('processing');
+      setMessages((prev) => [...prev, userMsg, placeholderMsg]);
+
+      try {
+        const res = await window.jarvisAPI.sendMessageStream(requestId, text);
+        if (!res.accepted) {
+          activeStreamRef.current = null;
+          setStreamState('FAILED');
+          setCoreState('idle');
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === placeholderId
+                ? { ...m, content: res.error || 'Unable to start stream.', type: 'warning' }
+                : m
+            )
+          );
+        }
+      } catch {
+        activeStreamRef.current = null;
+        setStreamState('FAILED');
+        setCoreState('idle');
+      }
+      return;
+    }
 
     setMessages((prev) => [...prev, userMsg]);
     setCoreState('processing');
@@ -92,18 +233,12 @@ export const App: React.FC = () => {
     try {
       if (window.jarvisAPI?.sendMessage) {
         const response = await window.jarvisAPI.sendMessage(text);
-        setCoreState('speaking');
         soundFx.playMessageChime();
         setMessages((prev) => [...prev, response]);
-
-        // Return to idle after speech interval
-        setTimeout(() => {
-          setCoreState('idle');
-        }, 2200);
+        setCoreState('idle');
       } else {
         // Fallback simulation in dev preview
         setTimeout(() => {
-          setCoreState('speaking');
           soundFx.playMessageChime();
           setMessages((prev) => [
             ...prev,
@@ -116,7 +251,7 @@ export const App: React.FC = () => {
               metadata: { confidenceScore: 0.99, affectedSubsystems: ['CORE_AI'] },
             },
           ]);
-          setTimeout(() => setCoreState('idle'), 1800);
+          setCoreState('idle');
         }, 900);
       }
     } catch {
@@ -252,8 +387,11 @@ export const App: React.FC = () => {
                 <ChatInterface
                   messages={messages}
                   coreState={coreState}
+                  streamState={streamState}
+                  activeStreamProvider={activeStreamProvider}
                   onCoreClick={handleToggleVoice}
                   onSelectAction={handleSendMessage}
+                  onCancelStream={handleCancelStream}
                 />
               )}
 

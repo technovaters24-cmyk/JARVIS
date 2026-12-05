@@ -9,7 +9,13 @@ import {
   OpenJarvisLocalBackend,
   validateLocalBackendConfig,
 } from './localBackend';
-import { ProviderRouter, type AIResponse, type RouteOptions } from './routing/providerRouter';
+import {
+  ProviderRouter,
+  type AIResponse,
+  type RouteOptions,
+  type StreamAIResponse,
+  type StreamRouteOptions,
+} from './routing/providerRouter';
 import type { IAIProvider, ConversationTurn } from './providers/types';
 import type {
   AIProviderId,
@@ -20,7 +26,7 @@ import type {
   TestProviderResult,
 } from '../../shared/types';
 
-export type { AIResponse, RouteOptions };
+export type { AIResponse, RouteOptions, StreamAIResponse, StreamRouteOptions };
 
 class AIProviderManager {
   private readonly localBackend = new OpenJarvisLocalBackend({
@@ -119,6 +125,14 @@ Key directives:
     options?: RouteOptions
   ): Promise<AIResponse> {
     return await this.router.routeAndGenerate(history, userMessage, options);
+  }
+
+  public async streamResponse(
+    history: ConversationTurn[],
+    userMessage: string,
+    options: StreamRouteOptions
+  ): Promise<StreamAIResponse> {
+    return await this.router.routeAndStream(history, userMessage, options);
   }
 
   public async testProvider(providerId: AIProviderId): Promise<TestProviderResult> {

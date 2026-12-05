@@ -1,10 +1,177 @@
-import type { IAIProvider, ConversationTurn, ProviderExecutionResult } from './types';
+import type { IAIProvider, ConversationTurn, ProviderExecutionResult, StreamCallbacks } from './types';
+import { consumeSseStream } from './sseStream';
 import type { TestProviderResult } from '../../../shared/types';
 
 export class GeminiProvider implements IAIProvider {
   public readonly id = 'gemini';
   public readonly displayName = 'Google Gemini';
   public readonly defaultModel = 'gemini-3.8-flash';
+
+  private buildRequestBody(
+    systemPrompt: string,
+    history: ConversationTurn[],
+    userMessage: string
+  ) {
+    const contents: Array<{ role: 'user' | 'model'; parts: [{ text: string }] }> = [];
+    for (const turn of history.slice(-10)) {
+      contents.push({
+        role: turn.role,
+        parts: [{ text: turn.text }],
+      });
+    }
+    contents.push({
+      role: 'user',
+      parts: [{ text: userMessage }],
+    });
+    return {
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents,
+      generationConfig: {
+        temperature: 0.7,
+        maxOutputTokens: 1024,
+      },
+    };
+  }
+
+  private classifyHttpError(status: number, apiErrorMsg: string): ProviderExecutionResult {
+    if (status === 429) {
+      return {
+        success: false,
+        statusCode: 429,
+        isQuotaError: true,
+        rawError: apiErrorMsg,
+        content: `Sir, the primary Google Gemini neural uplink has reached bandwidth / quota saturation (HTTP 429). Details: ${apiErrorMsg || 'Quota exceeded'}.`,
+        subsystems: ['GEMINI_QUOTA_SATURATION', 'BANDWIDTH_THROTTLE'],
+      };
+    }
+    if (status === 503) {
+      return {
+        success: false,
+        statusCode: 503,
+        isTemporaryServerError: true,
+        rawError: apiErrorMsg,
+        content: `Google Gemini neural cluster capacity alert (HTTP 503): High demand spike. Details: ${apiErrorMsg || 'Service Unavailable'}.`,
+        subsystems: ['GEMINI_CAPACITY_SPIKE'],
+      };
+    }
+    if (status === 401 || status === 403) {
+      return {
+        success: false,
+        statusCode: status,
+        isAuthError: true,
+        rawError: apiErrorMsg,
+        content: `Google Gemini authentication failure (HTTP ${status}): The stored API key was rejected. Details: ${apiErrorMsg || 'Access denied'}.`,
+        subsystems: ['AUTH_REJECTED'],
+      };
+    }
+    return {
+      success: false,
+      statusCode: status,
+      rawError: apiErrorMsg,
+      content: `Google Gemini transmission error (HTTP ${status}): ${apiErrorMsg || 'Service error'}.`,
+      subsystems: ['GEMINI_ERROR'],
+    };
+  }
+
+  public async streamResponse(
+    apiKey: string,
+    model: string,
+    systemPrompt: string,
+    history: ConversationTurn[],
+    userMessage: string,
+    callbacks: StreamCallbacks
+  ): Promise<ProviderExecutionResult> {
+    const targetModel = model?.trim() || this.defaultModel;
+    const requestBody = this.buildRequestBody(systemPrompt, history, userMessage);
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    const onExternalAbort = () => controller.abort();
+    if (callbacks.signal) {
+      if (callbacks.signal.aborted) {
+        clearTimeout(timeout);
+        return {
+          success: false,
+          content: 'Stream cancelled by operator.',
+          subsystems: ['STREAM_CANCELLED'],
+        };
+      }
+      callbacks.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:streamGenerateContent?alt=sse&key=${apiKey}`;
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        const apiErrorMsg = (errorData as any)?.error?.message || '';
+        return this.classifyHttpError(response.status, apiErrorMsg);
+      }
+
+      let fullText = '';
+      const { aborted } = await consumeSseStream(response, {
+        signal: controller.signal,
+        onDataPayload: (payload) => {
+          if (payload === '[DONE]') return false;
+          try {
+            const parsed = JSON.parse(payload) as any;
+            const delta = parsed?.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (typeof delta === 'string' && delta.length > 0) {
+              fullText += delta;
+              callbacks.onDelta(delta);
+            }
+          } catch {
+            // Skip malformed SSE JSON chunk safely
+          }
+          return true;
+        },
+      });
+
+      if (aborted || callbacks.signal?.aborted) {
+        return {
+          success: false,
+          content: fullText || 'Stream cancelled by operator.',
+          subsystems: ['STREAM_CANCELLED'],
+        };
+      }
+
+      return {
+        success: true,
+        statusCode: 200,
+        content:
+          fullText.trim() ||
+          'Directive acknowledged, Sir. No explicit textual data payload was returned by the inference model.',
+        subsystems: ['GEMINI_NEURAL_UPLINK', 'STREAM_ACTIVE'],
+      };
+    } catch (err: any) {
+      if (callbacks.signal?.aborted) {
+        return {
+          success: false,
+          content: 'Stream cancelled by operator.',
+          subsystems: ['STREAM_CANCELLED'],
+        };
+      }
+      const isTimeout = err?.name === 'AbortError';
+      return {
+        success: false,
+        isTemporaryServerError: isTimeout,
+        rawError: err?.message,
+        content: isTimeout
+          ? 'Google Gemini neural uplink streaming timeout.'
+          : `Google Gemini network connection unreachable: ${err?.message || 'Network anomaly'}.`,
+        subsystems: ['NET_ANOMALY'],
+      };
+    } finally {
+      clearTimeout(timeout);
+      callbacks.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
 
   public async generateResponse(
     apiKey: string,

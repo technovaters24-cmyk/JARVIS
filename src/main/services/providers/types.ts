@@ -16,6 +16,11 @@ export interface ProviderExecutionResult {
   rawError?: string;
 }
 
+export interface StreamCallbacks {
+  signal?: AbortSignal;
+  onDelta: (delta: string) => void;
+}
+
 export interface IAIProvider {
   readonly id: AIProviderId;
   readonly displayName: string;
@@ -27,6 +32,15 @@ export interface IAIProvider {
     systemPrompt: string,
     history: ConversationTurn[],
     userMessage: string
+  ): Promise<ProviderExecutionResult>;
+
+  streamResponse?(
+    apiKey: string,
+    model: string,
+    systemPrompt: string,
+    history: ConversationTurn[],
+    userMessage: string,
+    callbacks: StreamCallbacks
   ): Promise<ProviderExecutionResult>;
 
   testConnection(apiKey: string, model: string): Promise<TestProviderResult>;

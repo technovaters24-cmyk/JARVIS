@@ -11,6 +11,7 @@ import type {
   AIProviderId,
   CloudProviderId,
   LocalBackendHealth,
+  ChatStreamEvent,
 } from '../shared/types';
 
 // Inlined IPC channel constants for strict sandboxed preload compatibility
@@ -25,6 +26,9 @@ const IPC = {
   TELEMETRY_STREAM: 'jarvis:telemetry:stream',
 
   CHAT_SEND: 'jarvis:chat:send',
+  CHAT_STREAM_START: 'jarvis:chat:stream-start',
+  CHAT_STREAM_CANCEL: 'jarvis:chat:stream-cancel',
+  CHAT_STREAM_EVENT: 'jarvis:chat:stream-event',
   CHAT_CLEAR: 'jarvis:chat:clear',
   CHAT_GET_HISTORY: 'jarvis:chat:get-history',
   DIAGNOSTIC_RUN: 'jarvis:diagnostic:run',
@@ -67,6 +71,21 @@ const api: JarvisAPI = {
 
   sendMessage: async (text: string): Promise<ChatMessage> => {
     return await ipcRenderer.invoke(IPC.CHAT_SEND, text);
+  },
+  sendMessageStream: async (requestId: string, text: string) => {
+    return await ipcRenderer.invoke(IPC.CHAT_STREAM_START, requestId, text);
+  },
+  cancelMessageStream: async (requestId: string): Promise<boolean> => {
+    return await ipcRenderer.invoke(IPC.CHAT_STREAM_CANCEL, requestId);
+  },
+  onChatStreamEvent: (callback: (event: ChatStreamEvent) => void) => {
+    const subscription = (_event: Electron.IpcRendererEvent, payload: ChatStreamEvent) => {
+      callback(payload);
+    };
+    ipcRenderer.on(IPC.CHAT_STREAM_EVENT, subscription);
+    return () => {
+      ipcRenderer.removeListener(IPC.CHAT_STREAM_EVENT, subscription);
+    };
   },
   clearChatHistory: async (): Promise<void> => {
     await ipcRenderer.invoke(IPC.CHAT_CLEAR);
