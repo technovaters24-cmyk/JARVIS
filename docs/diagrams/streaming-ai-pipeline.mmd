@@ -1,0 +1,15 @@
+flowchart LR
+    User["User Chat / Voice Prompt"] --> UI["React ChatInterface + App.tsx\n(40ms Delta Batching)"]
+    UI -->|"sendMessageStream(requestId, text)"| Preload["Preload Bridge (window.jarvisAPI)"]
+    Preload -->|"CHAT_STREAM_START"| IPC["ipcMain + assertTrustedIpcSender"]
+    IPC --> Chat["ChatService\n(activeStreams Map + AbortController)"]
+    Chat -->|"Retrieve non-quarantined context"| SQLite["SqliteMemoryStore (FTS5)"]
+    Chat --> Router["ProviderRouter.routeAndStream()"]
+    Router --> Gemini["GeminiProvider\n(:streamGenerateContent?alt=sse)"]
+    Router --> Groq["GroqProvider\n(/v1/chat/completions stream=true)"]
+    Router --> Local["LocalAIProvider\n(Ollama NDJSON / OpenJarvis SSE)"]
+    Gemini -->|"onStart / onDelta / onComplete"| IPC
+    Groq -->|"onStart / onDelta / onComplete"| IPC
+    Local -->|"onStart / onDelta / onComplete"| IPC
+    IPC -->|"CHAT_STREAM_EVENT"| UI
+    UI -->|"STOP -> cancelMessageStream"| IPC

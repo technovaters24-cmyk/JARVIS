@@ -1,0 +1,14 @@
+flowchart TD
+    Legacy["Legacy JSON Files\n(chat-messages.json, jarvis-memory-state.json)"] -->|"Idempotent Migration\n(Originals Retained)"| DB["SqliteMemoryStore (node:sqlite)\njarvis-memory.db (WAL + FK ON)"]
+    DB --> Conv["conversations & messages"]
+    DB --> Prefs["user_preferences"]
+    DB --> Facts["long_term_facts + long_term_facts_fts (FTS5)"]
+    DB --> Quar["memory_quarantine\n(Suspicious Directives Blocked)"]
+    DB --> Traces["execution_traces\n(Secret-Redacted)"]
+
+    Input["New Fact / Note"] --> SecretCheck{"containsSensitiveSecret()?"}
+    SecretCheck -->|Yes| Reject["Reject Immediately"]
+    SecretCheck -->|No| InjCheck{"detectSuspiciousMemoryDirective()?"}
+    InjCheck -->|Yes| Quar
+    InjCheck -->|No| Facts
+    Facts -->|"retrieveContext() executable=false"| Prompt["Passive Reference Context\nin ProviderRouter"]

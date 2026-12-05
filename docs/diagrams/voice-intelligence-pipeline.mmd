@@ -1,0 +1,11 @@
+flowchart LR
+    Mic["Microphone\n(getUserMedia + AnalyserNode RMS)"] -->|"Push-to-Talk\n(Max 30s, 10MB Cap)"| IPC["jarvis:voice:transcribe\n(Electron Main)"]
+    WW["HonestLocalWakeWordAdapter\n('Hey J.A.R.V.I.S.' -> Unavailable / PTT Active)"] -.->|"Future Local Trigger"| Mic
+    IPC --> STT["VoiceSttService"]
+    STT -->|"Groq Key (DPAPI)"| GroqW["Groq Whisper\nwhisper-large-v3-turbo"]
+    STT -->|"Optional Loopback"| LocalSTT["Local Sidecar STT\n127.0.0.1"]
+    GroqW --> Chat["ChatService + ProviderRouter\n(Streaming Response)"]
+    LocalSTT --> Chat
+    Chat -->|"autoSpeak == true"| TTS["voiceRuntime SpeechSynthesis"]
+    TTS -->|"CINEMATIC (en-GB if installed, else David)"| Spk["Speaker Output"]
+    TTS -->|"NATURAL (Conversational)"| Spk

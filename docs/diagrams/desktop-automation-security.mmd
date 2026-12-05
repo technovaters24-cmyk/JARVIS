@@ -1,0 +1,13 @@
+flowchart TD
+    Req["Action Request\n(actionName, args)"] --> Gate["DesktopAutomationService\n+ ActionPolicyGate"]
+    Gate --> Forbidden{"In FORBIDDEN_TOOL_NAMES?"}
+    Forbidden -->|Yes| Block["ERR_TOOL_FORBIDDEN\n(Logged to execution_traces)"]
+    Forbidden -->|No| Allowlist{"In AllowlistToolRegistry?"}
+    Allowlist -->|No| BlockUnlisted["ERR_TOOL_NOT_ALLOWLISTED"]
+    Allowlist -->|Yes| Tier{"Deterministic Risk Tier"}
+    Tier -->|"allowlisted_safe (TRUSTED)"| Exec["Execute Scoped Action\n(Telemetry, Diag, URL, App, Memory)"]
+    Tier -->|"requires_approval or STRICT_APPROVAL"| Hash["Bind SHA-256(action + args) + 120s TTL"]
+    Hash --> Modal["ActionApprovalModal\n(Approve / Reject)"]
+    Modal -->|Rejected / Expired / Tampered| BlockUnapproved["ERR_APPROVAL_DENIED"]
+    Modal -->|Approved + Hash Match| Exec
+    Exec --> Trace["Sanitized Audit Log & SQLite Trace"]
