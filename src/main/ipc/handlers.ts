@@ -5,15 +5,23 @@ import { chatService } from '../services/chatService';
 import { credentialStorageService } from '../services/credentialStorageService';
 import { aiProviderManager } from '../services/aiProviderManager';
 import { aiConfigService } from '../services/aiConfigService';
-import type { AIProviderId, CloudProviderId, ProviderConfig } from '../../shared/types';
+import {
+  assertTrustedIpcSender,
+  isValidAIProviderId,
+  validateChatInput,
+  validateProviderConfigPatch,
+} from './validation';
+import type { CloudProviderId } from '../../shared/types';
 
 export function registerIpcHandlers(mainWindow: BrowserWindow): void {
   // Window management
-  ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
+  ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     mainWindow.minimize();
   });
 
-  ipcMain.handle(IPC_CHANNELS.WINDOW_MAXIMIZE, () => {
+  ipcMain.handle(IPC_CHANNELS.WINDOW_MAXIMIZE, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     if (mainWindow.isMaximized()) {
       mainWindow.unmaximize();
     } else {
@@ -21,43 +29,49 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
     }
   });
 
-  ipcMain.handle(IPC_CHANNELS.WINDOW_CLOSE, () => {
+  ipcMain.handle(IPC_CHANNELS.WINDOW_CLOSE, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     mainWindow.close();
   });
 
-  ipcMain.handle(IPC_CHANNELS.WINDOW_IS_MAXIMIZED, () => {
+  ipcMain.handle(IPC_CHANNELS.WINDOW_IS_MAXIMIZED, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     return mainWindow.isMaximized();
   });
 
   // Telemetry
-  ipcMain.handle(IPC_CHANNELS.TELEMETRY_GET, () => {
+  ipcMain.handle(IPC_CHANNELS.TELEMETRY_GET, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     return systemService.getTelemetry();
   });
 
   // Chat & AI Assistant
-  ipcMain.handle(IPC_CHANNELS.CHAT_SEND, async (_event, text: string) => {
-    if (typeof text !== 'string') {
-      throw new Error('Invalid input format');
-    }
-    return await chatService.handleUserMessage(text);
+  ipcMain.handle(IPC_CHANNELS.CHAT_SEND, async (event, text: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    const cleanText = validateChatInput(text);
+    return await chatService.handleUserMessage(cleanText);
   });
 
-  ipcMain.handle(IPC_CHANNELS.CHAT_CLEAR, () => {
+  ipcMain.handle(IPC_CHANNELS.CHAT_CLEAR, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     chatService.clearHistory();
     return true;
   });
 
-  ipcMain.handle(IPC_CHANNELS.CHAT_GET_HISTORY, () => {
+  ipcMain.handle(IPC_CHANNELS.CHAT_GET_HISTORY, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     return chatService.getSavedMessages();
   });
 
   // Diagnostics
-  ipcMain.handle(IPC_CHANNELS.DIAGNOSTIC_RUN, () => {
+  ipcMain.handle(IPC_CHANNELS.DIAGNOSTIC_RUN, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     return systemService.runDiagnostics();
   });
 
   // Application Info
-  ipcMain.handle(IPC_CHANNELS.APP_INFO, () => {
+  ipcMain.handle(IPC_CHANNELS.APP_INFO, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     return {
       name: 'J.A.R.V.I.S. Desktop',
       version: app.getVersion() || '1.0.0',
@@ -66,20 +80,22 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
   });
 
   // Multi-AI Neural Status & Configuration (with safeStorage DPAPI encryption)
-  ipcMain.handle(IPC_CHANNELS.AI_STATUS, () => {
+  ipcMain.handle(IPC_CHANNELS.AI_STATUS, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     return aiProviderManager.getStatus();
   });
 
-  ipcMain.handle(IPC_CHANNELS.AI_SET_CONFIG, (_event, config: Partial<ProviderConfig>) => {
-    if (!config || typeof config !== 'object') {
-      return aiConfigService.getConfig();
-    }
-    return aiConfigService.updateConfig(config);
+  ipcMain.handle(IPC_CHANNELS.AI_SET_CONFIG, (event, config: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    const current = aiConfigService.getConfig();
+    const validatedPatch = validateProviderConfigPatch(config, current.local);
+    return aiConfigService.updateConfig(validatedPatch);
   });
 
-  ipcMain.handle(IPC_CHANNELS.AI_SET_KEY, (_event, providerOrKey: string, maybeKey?: string) => {
-    let provider: string = 'gemini';
-    let key = '';
+  ipcMain.handle(IPC_CHANNELS.AI_SET_KEY, (event, providerOrKey: unknown, maybeKey?: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    let provider: unknown = 'gemini';
+    let key: unknown = '';
 
     if (maybeKey !== undefined) {
       provider = providerOrKey;
@@ -89,7 +105,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
     }
 
     if (provider !== 'gemini' && provider !== 'groq') {
-      return { success: false, error: `Unsupported cloud credential provider '${provider}'.` };
+      return { success: false, error: `Unsupported cloud credential provider '${String(provider)}'.` };
     }
     if (typeof key !== 'string') {
       return { success: false, error: 'Invalid key payload type.' };
@@ -97,19 +113,31 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
     return credentialStorageService.saveApiKey(provider as CloudProviderId, key);
   });
 
-  ipcMain.handle(IPC_CHANNELS.AI_DELETE_KEY, (_event, provider?: CloudProviderId) => {
-    const target = provider || 'gemini';
+  ipcMain.handle(IPC_CHANNELS.AI_DELETE_KEY, (event, provider?: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    const target = provider ?? 'gemini';
     if (target !== 'gemini' && target !== 'groq') {
       return false;
     }
     return credentialStorageService.deleteApiKey(target);
   });
 
-  ipcMain.handle(IPC_CHANNELS.AI_TEST_PROVIDER, (_event, provider: AIProviderId) => {
-    return aiProviderManager.testProvider(provider || 'gemini');
+  ipcMain.handle(IPC_CHANNELS.AI_TEST_PROVIDER, (event, provider: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    const target = provider ?? 'gemini';
+    if (!isValidAIProviderId(target)) {
+      return {
+        success: false,
+        latencyMs: 0,
+        message: 'Invalid Provider',
+        error: `Unknown provider '${String(target)}'.`,
+      };
+    }
+    return aiProviderManager.testProvider(target);
   });
 
-  ipcMain.handle(IPC_CHANNELS.LOCAL_HEALTH, () => {
+  ipcMain.handle(IPC_CHANNELS.LOCAL_HEALTH, (event) => {
+    assertTrustedIpcSender(event, mainWindow);
     return aiProviderManager.checkLocalBackendHealth();
   });
 

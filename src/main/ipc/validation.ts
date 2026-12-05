@@ -1,0 +1,125 @@
+import type { IpcMainInvokeEvent, BrowserWindow } from 'electron';
+import type { AIProviderId, LocalBackendConfig, ProviderConfig } from '../../shared/types';
+import { validateLocalBackendConfig } from '../services/localBackend/validation';
+
+export const MAX_CHAT_INPUT_CHARS = 32768;
+const VALID_PROVIDERS: ReadonlySet<string> = new Set(['gemini', 'groq', 'local']);
+const VALID_BACKUPS: ReadonlySet<string> = new Set(['gemini', 'groq', 'local', 'none']);
+
+export function isValidAIProviderId(id: unknown): id is AIProviderId {
+  return typeof id === 'string' && VALID_PROVIDERS.has(id);
+}
+
+/**
+ * Verifies the IPC invocation originates from the active application BrowserWindow
+ * on an expected local app/Vite origin, preventing untrusted frame invocation.
+ */
+export function assertTrustedIpcSender(
+  event: IpcMainInvokeEvent,
+  mainWindow: BrowserWindow
+): void {
+  if (mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('Untrusted IPC sender rejected.');
+  }
+
+  const frameUrl = event.senderFrame?.url || '';
+  if (frameUrl) {
+    const allowed =
+      frameUrl.startsWith('file://') ||
+      frameUrl.startsWith('http://localhost:5173') ||
+      frameUrl.startsWith('http://127.0.0.1:5173');
+    if (!allowed) {
+      throw new Error('Untrusted IPC sender frame origin rejected.');
+    }
+  }
+}
+
+export function validateChatInput(text: unknown): string {
+  if (typeof text !== 'string') {
+    throw new Error('Invalid chat input: expected string.');
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error('Invalid chat input: message cannot be empty.');
+  }
+  if (trimmed.length > MAX_CHAT_INPUT_CHARS) {
+    throw new Error(`Invalid chat input: exceeds ${MAX_CHAT_INPUT_CHARS} character limit.`);
+  }
+  return trimmed;
+}
+
+export function validateProviderConfigPatch(
+  raw: unknown,
+  currentLocal?: LocalBackendConfig
+): Partial<ProviderConfig> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid AI configuration payload.');
+  }
+
+  const input = raw as Record<string, unknown>;
+  const patch: Partial<ProviderConfig> = {};
+
+  if (input.primaryProvider !== undefined) {
+    if (!isValidAIProviderId(input.primaryProvider)) {
+      throw new Error(`Invalid primaryProvider '${String(input.primaryProvider)}'.`);
+    }
+    patch.primaryProvider = input.primaryProvider;
+  }
+
+  if (input.backupProvider !== undefined) {
+    if (typeof input.backupProvider !== 'string' || !VALID_BACKUPS.has(input.backupProvider)) {
+      throw new Error(`Invalid backupProvider '${String(input.backupProvider)}'.`);
+    }
+    patch.backupProvider = input.backupProvider as AIProviderId | 'none';
+  }
+
+  if (input.autoFailover !== undefined) {
+    if (typeof input.autoFailover !== 'boolean') {
+      throw new Error('Invalid autoFailover flag: expected boolean.');
+    }
+    patch.autoFailover = input.autoFailover;
+  }
+
+  if (input.allowLocalToCloudFallback !== undefined) {
+    if (typeof input.allowLocalToCloudFallback !== 'boolean') {
+      throw new Error('Invalid allowLocalToCloudFallback flag: expected boolean.');
+    }
+    patch.allowLocalToCloudFallback = input.allowLocalToCloudFallback;
+  }
+
+  if (input.geminiModel !== undefined) {
+    if (typeof input.geminiModel !== 'string' || !input.geminiModel.trim() || input.geminiModel.length > 128) {
+      throw new Error('Invalid geminiModel name.');
+    }
+    patch.geminiModel = input.geminiModel.trim();
+  }
+
+  if (input.groqModel !== undefined) {
+    if (typeof input.groqModel !== 'string' || !input.groqModel.trim() || input.groqModel.length > 128) {
+      throw new Error('Invalid groqModel name.');
+    }
+    patch.groqModel = input.groqModel.trim();
+  }
+
+  if (input.local !== undefined) {
+    if (!input.local || typeof input.local !== 'object' || Array.isArray(input.local)) {
+      throw new Error('Invalid local backend configuration object.');
+    }
+    const merged: LocalBackendConfig = {
+      enabled: false,
+      kind: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'qwen3.5:2b',
+      timeoutMs: 20000,
+      ...(currentLocal || {}),
+      ...(input.local as Partial<LocalBackendConfig>),
+    };
+    const check = validateLocalBackendConfig(merged);
+    if (!check.valid) {
+      throw new Error(`Invalid local backend configuration: ${check.errors.join(' ')}`);
+    }
+    patch.local = merged;
+  }
+
+  return patch;
+}

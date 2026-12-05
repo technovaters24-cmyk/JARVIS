@@ -11,6 +11,7 @@ export interface LocalChatRequest {
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export type LocalBackendErrorCode =

@@ -123,6 +123,13 @@ export class JsonMemoryStore implements IMemoryStore {
       },
       updatePreferences: (partial) => {
         this.ensureStateLoaded();
+        if (partial.preferredFormOfAddress !== undefined) {
+          const cleanAddress = partial.preferredFormOfAddress.trim().slice(0, 64);
+          if (!cleanAddress || containsSensitiveSecret(cleanAddress)) {
+            throw new Error('Invalid or sensitive preferredFormOfAddress rejected.');
+          }
+          partial = { ...partial, preferredFormOfAddress: cleanAddress };
+        }
         this.preferencesState = {
           ...this.preferencesState,
           ...partial,
@@ -279,6 +286,13 @@ export class JsonMemoryStore implements IMemoryStore {
         }
       }
     } catch {
+      try {
+        if (fs.existsSync(this.chatPath)) {
+          fs.copyFileSync(this.chatPath, `${this.chatPath}.corrupt-${Date.now()}`);
+        }
+      } catch {
+        // ignore backup error
+      }
       this.savedMessages = [];
       this.turns = [];
     }
@@ -312,6 +326,13 @@ export class JsonMemoryStore implements IMemoryStore {
         }
       }
     } catch {
+      try {
+        if (fs.existsSync(this.statePath)) {
+          fs.copyFileSync(this.statePath, `${this.statePath}.corrupt-${Date.now()}`);
+        }
+      } catch {
+        // ignore backup error
+      }
       this.factsState = [];
     }
     this.loadedState = true;

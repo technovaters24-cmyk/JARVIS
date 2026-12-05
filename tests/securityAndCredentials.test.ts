@@ -162,3 +162,70 @@ describe('CredentialStorageService & AIConfigService Isolation [Mock Electron Ha
     assert.equal(validCfg.local?.baseUrl, 'http://127.0.0.1:11434');
   });
 });
+
+describe('Block 1 Security Hardening Regressions [Unit + Mock]', () => {
+  it('IPC validation rejects oversized chat, invalid provider patches, and untrusted senders', () => {
+    const {
+      assertTrustedIpcSender,
+      validateChatInput,
+      validateProviderConfigPatch,
+      MAX_CHAT_INPUT_CHARS,
+    } = require('../src/main/ipc/validation');
+
+    assert.throws(() => validateChatInput('   '));
+    assert.throws(() => validateChatInput('x'.repeat(MAX_CHAT_INPUT_CHARS + 1)));
+    assert.equal(validateChatInput('  Status check  '), 'Status check');
+
+    assert.throws(() => validateProviderConfigPatch({ primaryProvider: 'evil_provider' }));
+    assert.throws(() => validateProviderConfigPatch({ local: { baseUrl: 'http://127.0.0.1:11434?leak=1' } }));
+    const okPatch = validateProviderConfigPatch({ primaryProvider: 'gemini', autoFailover: true });
+    assert.equal(okPatch.primaryProvider, 'gemini');
+
+    const fakeWebContents = { id: 1 };
+    const fakeWin = { isDestroyed: () => false, webContents: fakeWebContents };
+    assert.doesNotThrow(() =>
+      assertTrustedIpcSender({ sender: fakeWebContents, senderFrame: { url: 'file:///app/index.html' } }, fakeWin)
+    );
+    assert.throws(() =>
+      assertTrustedIpcSender({ sender: { id: 99 }, senderFrame: { url: 'file:///app/index.html' } }, fakeWin)
+    );
+    assert.throws(() =>
+      assertTrustedIpcSender({ sender: fakeWebContents, senderFrame: { url: 'https://evil.example/x' } }, fakeWin)
+    );
+  });
+
+  it('OpenJarvisLocalBackend blocks HTTP redirects and oversized responses', async () => {
+    const { OpenJarvisLocalBackend } = require('../src/main/services/localBackend');
+
+    const redirectBackend = new OpenJarvisLocalBackend({
+      getConfig: () => ({
+        enabled: true,
+        kind: 'ollama',
+        baseUrl: 'http://127.0.0.1:11434',
+        model: 'qwen3.5:2b',
+        timeoutMs: 3000,
+      }),
+      fetchImpl: async (_url: string, init?: RequestInit) => {
+        assert.equal(init?.redirect, 'error');
+        throw new TypeError('Failed to fetch: redirect mode is error');
+      },
+    });
+    const redirRes = await redirectBackend.generate({ messages: [{ role: 'user', content: 'Hi' }] });
+    assert.equal(redirRes.success, false);
+    assert.equal(redirRes.error?.code, 'NON_LOOPBACK_REJECTED');
+
+    const hugeBackend = new OpenJarvisLocalBackend({
+      getConfig: () => ({
+        enabled: true,
+        kind: 'ollama',
+        baseUrl: 'http://127.0.0.1:11434',
+        model: 'qwen3.5:2b',
+        timeoutMs: 3000,
+      }),
+      fetchImpl: async () =>
+        new Response('A'.repeat(3 * 1024 * 1024), { status: 200 }),
+    });
+    const hugeRes = await hugeBackend.generate({ messages: [{ role: 'user', content: 'Hi' }] });
+    assert.equal(hugeRes.success, false);
+  });
+});

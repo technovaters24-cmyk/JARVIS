@@ -72,6 +72,8 @@ export function validateLocalBackendConfig(
         );
       } else if (parsed.username || parsed.password) {
         errors.push('Embedded credentials in local backend URL are not permitted.');
+      } else if (parsed.search || parsed.hash) {
+        errors.push('Local backend baseUrl must not contain query parameters or hash fragments.');
       } else {
         normalizedBaseUrl = parsed.origin;
       }

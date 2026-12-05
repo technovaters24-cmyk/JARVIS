@@ -12,6 +12,9 @@ import { validateLocalBackendConfig } from './validation';
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+export const MAX_LOCAL_RESPONSE_BYTES = 2 * 1024 * 1024;
+export const MAX_LOCAL_STREAM_BYTES = 4 * 1024 * 1024;
+
 interface LocalBackendEndpoints {
   healthPath: string;
   modelsPath: string;
@@ -47,6 +50,14 @@ function getEndpointsForKind(kind: LocalBackendKind): LocalBackendEndpoints {
 function classifyNetworkError(err: unknown, timeoutMs: number): LocalBackendError {
   const errorObj = err as { name?: string; message?: string; cause?: { code?: string } } | undefined;
   const rawMessage = errorObj?.message || 'Unknown local backend transport error';
+  if (rawMessage.toLowerCase().includes('redirect')) {
+    return {
+      code: 'NON_LOOPBACK_REJECTED',
+      message: 'Local backend HTTP redirect blocked by security policy.',
+      retryable: false,
+      rawError: rawMessage,
+    };
+  }
   const isTimeout = errorObj?.name === 'AbortError' || rawMessage.toLowerCase().includes('abort');
   if (isTimeout) {
     return {
@@ -162,18 +173,62 @@ export class OpenJarvisLocalBackend implements ILocalInferenceBackend {
   private async fetchWithTimeout(
     url: string,
     init: RequestInit,
-    timeoutMs: number
+    timeoutMs: number,
+    externalSignal?: AbortSignal
   ): Promise<Response> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     try {
       return await this.fetchFn(url, {
         ...init,
+        redirect: 'error',
         signal: controller.signal,
       });
     } finally {
       clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
+  }
+
+  private async readBoundedText(response: Response, maxBytes = MAX_LOCAL_RESPONSE_BYTES): Promise<string> {
+    if (!response.body) {
+      const text = await response.text();
+      if (Buffer.byteLength(text, 'utf-8') > maxBytes) {
+        throw new Error(`Local backend response exceeded ${maxBytes} byte limit.`);
+      }
+      return text;
+    }
+
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Local backend response exceeded ${maxBytes} byte limit.`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf-8');
   }
 
   private parseModelNames(payload: unknown): string[] {
@@ -385,13 +440,14 @@ export class OpenJarvisLocalBackend implements ILocalInferenceBackend {
           headers: this.buildHeaders(config),
           body: JSON.stringify(body),
         },
-        timeoutMs
+        timeoutMs,
+        request.signal
       );
 
       const latencyMs = Math.round(performance.now() - startTime);
 
       if (!response.ok) {
-        const text = await response.text().catch(() => '');
+        const text = await this.readBoundedText(response, 64 * 1024).catch(() => '');
         const err = classifyHttpError(response.status, text);
         return {
           success: false,
@@ -402,7 +458,13 @@ export class OpenJarvisLocalBackend implements ILocalInferenceBackend {
         };
       }
 
-      const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      const rawText = await this.readBoundedText(response, MAX_LOCAL_RESPONSE_BYTES);
+      let data: Record<string, unknown> | null = null;
+      try {
+        data = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        data = null;
+      }
       if (!data) {
         const err: LocalBackendError = {
           code: 'MALFORMED_RESPONSE',
@@ -547,7 +609,8 @@ export class OpenJarvisLocalBackend implements ILocalInferenceBackend {
           headers: this.buildHeaders(config),
           body: JSON.stringify(body),
         },
-        timeoutMs
+        timeoutMs,
+        request.signal
       );
     } catch (err: unknown) {
       yield {
@@ -560,7 +623,7 @@ export class OpenJarvisLocalBackend implements ILocalInferenceBackend {
     }
 
     if (!response.ok) {
-      const text = await response.text().catch(() => '');
+      const text = await this.readBoundedText(response, 64 * 1024).catch(() => '');
       yield {
         delta: '',
         done: true,
@@ -587,25 +650,58 @@ export class OpenJarvisLocalBackend implements ILocalInferenceBackend {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let streamBytes = 0;
 
     try {
       while (true) {
+        if (request.signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          yield {
+            delta: '',
+            done: true,
+            modelUsed: targetModel,
+            error: {
+              code: 'TIMEOUT',
+              message: 'Local stream cancelled by caller.',
+              retryable: false,
+            },
+          };
+          return;
+        }
         const { value, done } = await reader.read();
         if (done) break;
+        if (value) {
+          streamBytes += value.byteLength;
+          if (streamBytes > MAX_LOCAL_STREAM_BYTES) {
+            await reader.cancel().catch(() => {});
+            yield {
+              delta: '',
+              done: true,
+              modelUsed: targetModel,
+              error: {
+                code: 'MALFORMED_RESPONSE',
+                message: `Local stream exceeded ${MAX_LOCAL_STREAM_BYTES} byte limit.`,
+                retryable: false,
+              },
+            };
+            return;
+          }
+        }
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
 
         for (const rawLine of lines) {
           const line = rawLine.trim();
-          if (!line) continue;
+          if (!line || line.startsWith(':')) continue;
 
           if (endpoints.isOllamaNative) {
-            const parsed = JSON.parse(line) as {
-              message?: { content?: string };
-              done?: boolean;
-              model?: string;
-            };
+            let parsed: { message?: { content?: string }; done?: boolean; model?: string };
+            try {
+              parsed = JSON.parse(line);
+            } catch {
+              continue;
+            }
             yield {
               delta: parsed.message?.content ?? '',
               done: Boolean(parsed.done),
@@ -617,10 +713,15 @@ export class OpenJarvisLocalBackend implements ILocalInferenceBackend {
               yield { delta: '', done: true, modelUsed: targetModel };
               return;
             }
-            const parsed = JSON.parse(payloadStr) as {
+            let parsed: {
               choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>;
               model?: string;
             };
+            try {
+              parsed = JSON.parse(payloadStr);
+            } catch {
+              continue;
+            }
             const delta = parsed.choices?.[0]?.delta?.content ?? '';
             const finished = parsed.choices?.[0]?.finish_reason != null;
             yield {
