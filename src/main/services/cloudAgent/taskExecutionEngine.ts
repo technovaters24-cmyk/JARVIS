@@ -1,4 +1,5 @@
-import type { PolicyEvaluationContext } from './autonomyPolicyEngine';
+import * as crypto from 'crypto';
+import { canonicalToolArgsHash, type PolicyEvaluationContext } from './autonomyPolicyEngine';
 import type { LocalToolExecutionRecord, LocalToolRegistry } from './localToolRegistry';
 
 export type CloudTaskState =
@@ -19,7 +20,18 @@ export interface CloudTaskStepSpec {
   arguments: Record<string, unknown>;
   dependsOn?: string[];
   idempotent?: boolean;
+  maxRetries?: number;
   approvalToken?: PolicyEvaluationContext['approvalToken'];
+}
+
+export interface PendingTaskApproval {
+  approvalId: string;
+  stepId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  paramsHash: string;
+  reason: string;
+  expiresAtMs: number;
 }
 
 export interface CloudTaskRecord {
@@ -29,26 +41,38 @@ export interface CloudTaskRecord {
   steps: CloudTaskStepSpec[];
   completedStepIds: string[];
   results: Record<string, LocalToolExecutionRecord>;
+  pendingApproval?: PendingTaskApproval;
   createdAt: string;
   updatedAt: string;
   error?: string;
+}
+
+export interface TaskApprovalResumeInput {
+  approvalId: string;
+  approved: boolean;
+  paramsHash: string;
+  expiresAtMs?: number;
 }
 
 export interface CloudShutdownReport {
   acceptingNewTasks: false;
   finishedTaskIds: string[];
   unresolvedTaskIds: string[];
+  pendingApprovalTaskIds: string[];
 }
 
 /**
  * Ephemeral local Windows Task Execution Engine supporting 10 lifecycle states,
- * dependency ordering, duplicate/non-idempotent execution guards, and graceful cloud shutdown.
- * Stores transient execution state in memory only (no permanent local conversational DB).
+ * dependency ordering, concurrent/duplicate execution locks, approval resumption,
+ * and graceful cloud shutdown.
+ * Note: Task maps are in-memory only; cross-restart crash recovery is not implemented locally.
  */
 export class TaskExecutionEngine {
   private readonly registry: LocalToolRegistry;
   private readonly tasks = new Map<string, CloudTaskRecord>();
   private readonly executedStepKeys = new Set<string>();
+  private readonly activeTaskIds = new Set<string>();
+  private readonly taskAbortControllers = new Map<string, AbortController>();
   private acceptingNewTasks = true;
 
   constructor(registry: LocalToolRegistry) {
@@ -110,10 +134,65 @@ export class TaskExecutionEngine {
     if (task.state === 'COMPLETED' || task.state === 'FAILED' || task.state === 'CANCELLED') {
       return false;
     }
+    this.taskAbortControllers.get(taskId)?.abort();
     task.state = 'CANCELLED';
+    task.pendingApproval = undefined;
     task.error = reason;
     task.updatedAt = new Date().toISOString();
     return true;
+  }
+
+  public async resumeTask(
+    taskId: string,
+    approval: TaskApprovalResumeInput,
+    onProgress?: (task: CloudTaskRecord) => void
+  ): Promise<CloudTaskRecord> {
+    const task = this.tasks.get(taskId);
+    if (!task) {
+      throw new Error(`Unknown taskId '${taskId}'.`);
+    }
+    if (task.state !== 'WAITING_FOR_APPROVAL' || !task.pendingApproval) {
+      throw new Error(`Task '${taskId}' is not waiting for approval (state=${task.state}).`);
+    }
+    const pending = task.pendingApproval;
+    if (approval.approvalId !== pending.approvalId) {
+      throw new Error(`Approval ID mismatch for task '${taskId}'.`);
+    }
+    if (Date.now() > (approval.expiresAtMs ?? pending.expiresAtMs)) {
+      task.pendingApproval = undefined;
+      task.state = 'FAILED';
+      task.error = 'Pending approval expired before resumption.';
+      task.updatedAt = new Date().toISOString();
+      onProgress?.(this.snapshotTask(task));
+      return this.snapshotTask(task);
+    }
+    if (approval.paramsHash !== pending.paramsHash) {
+      throw new Error(`Approval parameter hash mismatch for task '${taskId}'.`);
+    }
+
+    if (!approval.approved) {
+      task.pendingApproval = undefined;
+      task.state = 'CANCELLED';
+      task.error = `Operation '${pending.toolName}' rejected by user.`;
+      task.updatedAt = new Date().toISOString();
+      onProgress?.(this.snapshotTask(task));
+      return this.snapshotTask(task);
+    }
+
+    const step = task.steps.find((s) => s.stepId === pending.stepId);
+    if (!step) {
+      throw new Error(`Pending step '${pending.stepId}' not found in task '${taskId}'.`);
+    }
+    step.approvalToken = {
+      approvalId: approval.approvalId,
+      taskId,
+      paramsHash: approval.paramsHash,
+      expiresAtMs: approval.expiresAtMs ?? pending.expiresAtMs,
+      approved: true,
+    };
+    task.pendingApproval = undefined;
+    task.error = undefined;
+    return await this.executeTask(taskId, onProgress);
   }
 
   public async executeTask(
@@ -129,70 +208,109 @@ export class TaskExecutionEngine {
       return this.snapshotTask(task);
     }
 
+    if (this.activeTaskIds.has(taskId)) {
+      throw new Error(`Concurrent execution prevented: task '${taskId}' is already running.`);
+    }
+
+    this.activeTaskIds.add(taskId);
+    const controller = new AbortController();
+    this.taskAbortControllers.set(taskId, controller);
+
     const transition = (next: CloudTaskState, error?: string) => {
       task.state = next;
-      if (error) task.error = error;
+      if (error !== undefined) task.error = error;
       task.updatedAt = new Date().toISOString();
       onProgress?.(this.snapshotTask(task));
     };
 
-    transition('PLANNING');
-    transition('READY');
-    transition('RUNNING');
-
-    for (const step of task.steps) {
-      if ((task.state as CloudTaskState) === 'CANCELLED' || (task.state as CloudTaskState) === 'INTERRUPTED') {
-        return this.snapshotTask(task);
+    try {
+      if (task.state === 'CREATED') {
+        transition('PLANNING');
       }
+      transition('READY');
+      transition('RUNNING');
 
-      // Dependency verification
-      for (const dep of step.dependsOn ?? []) {
-        if (!task.completedStepIds.includes(dep)) {
-          transition('FAILED', `Unsatisfied dependency '${dep}' for step '${step.stepId}'.`);
+      for (const step of task.steps) {
+        if (controller.signal.aborted || (task.state as CloudTaskState) === 'CANCELLED' || (task.state as CloudTaskState) === 'INTERRUPTED') {
           return this.snapshotTask(task);
         }
-      }
 
-      // Duplicate execution prevention
-      const execKey = `${taskId}:${step.stepId}`;
-      if (this.executedStepKeys.has(execKey)) {
-        transition('FAILED', `Duplicate step execution prevented for '${step.stepId}'.`);
-        return this.snapshotTask(task);
-      }
+        // Preserve previously completed steps when resuming from WAITING_FOR_APPROVAL
+        if (task.completedStepIds.includes(step.stepId)) {
+          continue;
+        }
 
-      this.executedStepKeys.add(execKey);
-      const result = await this.registry.executeTool(step.toolName, step.arguments, step.approvalToken);
-      task.results[step.stepId] = result;
+        // Dependency verification
+        for (const dep of step.dependsOn ?? []) {
+          if (!task.completedStepIds.includes(dep)) {
+            transition('FAILED', `Unsatisfied dependency '${dep}' for step '${step.stepId}'.`);
+            return this.snapshotTask(task);
+          }
+        }
 
-      if (!result.success) {
-        if (result.errorCode === 'ERR_APPROVAL_REQUIRED') {
-          // Allow re-attempt once valid approval arrives
-          this.executedStepKeys.delete(execKey);
-          transition('WAITING_FOR_APPROVAL', result.error);
+        const execKey = `${taskId}:${step.stepId}`;
+        if (this.executedStepKeys.has(execKey)) {
+          transition('FAILED', `Duplicate step execution prevented for '${step.stepId}'.`);
           return this.snapshotTask(task);
         }
-        transition('FAILED', result.error || `Step '${step.stepId}' failed.`);
+
+        this.executedStepKeys.add(execKey);
+        const maxAttempts = step.idempotent === true ? Math.max(1, (step.maxRetries ?? 0) + 1) : 1;
+        let result!: LocalToolExecutionRecord;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          result = await this.registry.executeTool(step.toolName, step.arguments, step.approvalToken, taskId);
+          if (result.success || result.errorCode === 'ERR_APPROVAL_REQUIRED') break;
+          if (attempt < maxAttempts && !controller.signal.aborted) {
+            await new Promise((r) => setTimeout(r, 20 * attempt));
+          }
+        }
+        task.results[step.stepId] = result;
+
+        if (!result.success) {
+          if (result.errorCode === 'ERR_APPROVAL_REQUIRED') {
+            this.executedStepKeys.delete(execKey);
+            task.pendingApproval = {
+              approvalId: `apr-${crypto.randomBytes(6).toString('hex')}`,
+              stepId: step.stepId,
+              toolName: step.toolName,
+              arguments: { ...step.arguments },
+              paramsHash: canonicalToolArgsHash(step.toolName, step.arguments),
+              reason: result.error || `Tool '${step.toolName}' requires user approval.`,
+              expiresAtMs: Date.now() + 5 * 60 * 1000,
+            };
+            transition('WAITING_FOR_APPROVAL', result.error);
+            return this.snapshotTask(task);
+          }
+          transition('FAILED', result.error || `Step '${step.stepId}' failed.`);
+          return this.snapshotTask(task);
+        }
+
+        task.completedStepIds.push(step.stepId);
+      }
+
+      if (controller.signal.aborted) {
         return this.snapshotTask(task);
       }
 
-      task.completedStepIds.push(step.stepId);
-    }
+      transition('VERIFYING');
+      const allDone = task.steps.every((s) => task.completedStepIds.includes(s.stepId));
+      if (!allDone) {
+        transition('FAILED', 'Task verification failed: incomplete steps.');
+        return this.snapshotTask(task);
+      }
 
-    transition('VERIFYING');
-    const allDone = task.steps.every((s) => task.completedStepIds.includes(s.stepId));
-    if (!allDone) {
-      transition('FAILED', 'Task verification failed: incomplete steps.');
+      transition('COMPLETED');
       return this.snapshotTask(task);
+    } finally {
+      this.activeTaskIds.delete(taskId);
+      this.taskAbortControllers.delete(taskId);
     }
-
-    transition('COMPLETED');
-    return this.snapshotTask(task);
   }
 
   /**
-   * Graceful Cloud Shutdown (§9):
+   * Graceful Cloud Shutdown (§11):
    * Stops accepting new tasks, waits for currently running/safe tasks up to gracePeriodMs,
-   * interrupts pending/waiting tasks safely, and reports unresolved task IDs.
+   * interrupts pending/waiting tasks safely (preserving pending approvals), and reports unresolved task IDs.
    */
   public async handleCloudShutdown(
     runningPromises: Map<string, Promise<CloudTaskRecord>>,
@@ -201,6 +319,7 @@ export class TaskExecutionEngine {
     this.acceptingNewTasks = false;
     const finishedTaskIds: string[] = [];
     const unresolvedTaskIds: string[] = [];
+    const pendingApprovalTaskIds: string[] = [];
 
     if (runningPromises.size > 0) {
       await Promise.race([
@@ -212,7 +331,11 @@ export class TaskExecutionEngine {
     for (const task of this.tasks.values()) {
       if (task.state === 'COMPLETED') {
         finishedTaskIds.push(task.taskId);
+      } else if (task.state === 'WAITING_FOR_APPROVAL') {
+        pendingApprovalTaskIds.push(task.taskId);
+        unresolvedTaskIds.push(task.taskId);
       } else if (task.state !== 'FAILED' && task.state !== 'CANCELLED') {
+        this.taskAbortControllers.get(task.taskId)?.abort();
         task.state = 'INTERRUPTED';
         task.error = 'Suspended cleanly due to cloud shutdown.';
         task.updatedAt = new Date().toISOString();
@@ -224,6 +347,7 @@ export class TaskExecutionEngine {
       acceptingNewTasks: false,
       finishedTaskIds,
       unresolvedTaskIds,
+      pendingApprovalTaskIds,
     };
   }
 }

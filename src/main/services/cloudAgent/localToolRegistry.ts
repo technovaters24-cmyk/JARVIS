@@ -81,6 +81,10 @@ export class LocalToolRegistry {
     return Array.from(this.tools.values()).map(({ execute: _e, ...meta }) => meta);
   }
 
+  public getPolicyAuditLog(limit = 50) {
+    return this.policy.getAuditLog(limit);
+  }
+
   public getExecutionLogs(limit = 50): LocalToolExecutionRecord[] {
     return this.executionLog.slice(-limit).reverse();
   }
@@ -98,7 +102,8 @@ export class LocalToolRegistry {
   public async executeTool(
     toolId: string,
     args: Record<string, unknown>,
-    approvalToken?: PolicyEvaluationContext['approvalToken']
+    approvalToken?: PolicyEvaluationContext['approvalToken'],
+    taskId?: string
   ): Promise<LocalToolExecutionRecord> {
     const start = performance.now();
     const executionId = `exec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -141,6 +146,7 @@ export class LocalToolRegistry {
 
     const policyDecision = this.policy.evaluate(normalized, tool.permissionLevel, schemaCheck.sanitized, {
       authorizedRoots: this.deps.authorizedRoots,
+      taskId,
       approvalToken,
     });
 
@@ -347,8 +353,8 @@ export class LocalToolRegistry {
     this.register({
       id: 'file.edit',
       category: 'file',
-      description: 'Update an existing file inside an authorized folder.',
-      permissionLevel: 'CONDITIONAL',
+      description: 'Update an existing file inside an authorized folder (requires user approval).',
+      permissionLevel: 'APPROVAL_REQUIRED',
       idempotent: false,
       timeoutMs: 5000,
       inputSchema: {
@@ -374,8 +380,8 @@ export class LocalToolRegistry {
     this.register({
       id: 'file.rename',
       category: 'file',
-      description: 'Rename or move a file strictly within authorized folders.',
-      permissionLevel: 'CONDITIONAL',
+      description: 'Rename or move a file strictly within authorized folders (requires user approval).',
+      permissionLevel: 'APPROVAL_REQUIRED',
       idempotent: false,
       timeoutMs: 5000,
       inputSchema: {

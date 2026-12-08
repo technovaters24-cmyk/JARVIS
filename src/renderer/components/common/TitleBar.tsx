@@ -54,7 +54,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onMuteToggle }) => {
         backgroundColor: '#03060a',
         borderBottom: '1px solid rgba(0, 243, 255, 0.15)',
         userSelect: 'none',
-        WebkitAppRegion: 'drag' as any,
+        ...({ WebkitAppRegion: 'drag' } as React.CSSProperties),
         zIndex: 1000,
         position: 'relative',
       }}
@@ -116,7 +116,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onMuteToggle }) => {
           display: 'flex',
           alignItems: 'center',
           gap: '14px',
-          WebkitAppRegion: 'no-drag' as any,
+          ...({ WebkitAppRegion: 'no-drag' } as React.CSSProperties),
         }}
       >
         <div
@@ -179,7 +179,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onMuteToggle }) => {
         style={{
           display: 'flex',
           alignItems: 'center',
-          WebkitAppRegion: 'no-drag' as any,
+          ...({ WebkitAppRegion: 'no-drag' } as React.CSSProperties),
           height: '100%',
         }}
       >

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import type { DiagnosticResult } from '@shared/types';
-import { Activity, ShieldCheck, CheckCircle2, AlertCircle, Play, RefreshCw } from 'lucide-react';
+import { Activity, CheckCircle2, AlertCircle, Play, RefreshCw } from 'lucide-react';
 import { soundFx } from '../common/AudioSynthesizer';
 
 interface DiagnosticsViewProps {

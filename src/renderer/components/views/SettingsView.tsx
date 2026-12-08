@@ -1597,8 +1597,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#7ba9c2' }}>
-            AGENT: {bgAgentStatus.running ? `RUNNING (PID ${bgAgentStatus.pid})` : 'STOPPED'} | CLOUD LINK: {bgAgentStatus.cloudConnection.state} | HOST SESSION: {bgAgentStatus.cloudSession.state} ({bgAgentStatus.cloudSession.providerLabel}) | TASKS: {bgAgentStatus.tasks.length}
+            AGENT: {bgAgentStatus.running ? `RUNNING (PID ${bgAgentStatus.pid})` : 'STOPPED'} | TRANSPORT: {bgAgentStatus.cloudConnection.transportConnected ? 'OPEN' : 'CLOSED'} | CLOUD AUTH: {bgAgentStatus.cloudConnection.authenticated ? 'AUTHENTICATED' : bgAgentStatus.cloudConnection.state} | RECONNECTS: {bgAgentStatus.cloudConnection.reconnectAttempt} | HOST: {bgAgentStatus.cloudSession.state} ({bgAgentStatus.cloudSession.providerLabel}) | TASKS: {bgAgentStatus.tasks.length}
           </div>
+          {bgAgentStatus.cloudConnection.lastError && (
+            <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#ff8a8a' }}>
+              CLOUD ERROR: {bgAgentStatus.cloudConnection.lastError}
+            </div>
+          )}
 
           <form
             onSubmit={async (e) => {
@@ -1629,6 +1634,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </form>
 
           <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#8ec7de' }}>
+            <label>
+              Lifecycle Mode:{' '}
+              <select
+                value={bgAgentStatus.config.lifecycleMode}
+                onChange={async (e) => {
+                  await window.jarvisAPI.setBackgroundAgentConfig({
+                    lifecycleMode: e.target.value as 'service' | 'ui',
+                  });
+                  await fetchMission06Statuses();
+                }}
+                style={{ background: '#030810', color: '#00f3ff', border: '1px solid rgba(0,243,255,0.3)', padding: '2px 6px', fontFamily: 'var(--font-mono)', fontSize: '10px' }}
+              >
+                <option value="service">Service Mode (Keep Running)</option>
+                <option value="ui">UI Mode (Stop on Exit)</option>
+              </select>
+            </label>
+            <label>
+              UI Close:{' '}
+              <select
+                value={bgAgentStatus.config.uiCloseAction}
+                onChange={async (e) => {
+                  await window.jarvisAPI.setBackgroundAgentConfig({
+                    uiCloseAction: e.target.value as 'hide_to_background' | 'exit_app',
+                  });
+                  await fetchMission06Statuses();
+                }}
+                style={{ background: '#030810', color: '#00f3ff', border: '1px solid rgba(0,243,255,0.3)', padding: '2px 6px', fontFamily: 'var(--font-mono)', fontSize: '10px' }}
+              >
+                <option value="hide_to_background">Hide to Background</option>
+                <option value="exit_app">Exit UI Window</option>
+              </select>
+            </label>
             <label>
               <input
                 type="checkbox"
@@ -1668,6 +1705,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </select>
             </label>
           </div>
+          {bgAgentStatus.tasks.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#b4e4f7', borderTop: '1px solid rgba(0,243,255,0.12)', paddingTop: '6px' }}>
+              {bgAgentStatus.tasks.slice(-5).map((t) => (
+                <div key={t.taskId}>
+                  [{t.state}] {t.taskId} — {t.goal} ({t.completedStepIds?.length ?? 0}/{t.steps?.length ?? 0})
+                  {t.pendingApproval ? ` | WAITING APPROVAL: ${t.pendingApproval.toolName}` : ''}
+                  {t.error ? ` | ${t.error}` : ''}
+                </div>
+              ))}
+            </div>
+          )}
 
           {bgAgentNotice && (
             <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#00f3ff' }}>{bgAgentNotice}</div>

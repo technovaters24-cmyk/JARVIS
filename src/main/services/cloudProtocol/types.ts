@@ -4,6 +4,7 @@ export type CloudMessageType =
   | 'client.register'
   | 'auth.challenge'
   | 'auth.verify'
+  | 'auth.ok'
   | 'heartbeat.ping'
   | 'heartbeat.pong'
   | 'chat.request'
@@ -150,6 +151,8 @@ export interface CloudErrorPayload {
 
 export interface CloudConnectionStatusSnapshot {
   state: CloudConnectionState;
+  transportConnected: boolean;
+  authenticated: boolean;
   endpointUrl: string | null;
   sessionId: string | null;
   lastHeartbeatAt: string | null;
@@ -165,4 +168,5 @@ export interface CloudClientConfig {
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
   connectTimeoutMs?: number;
+  authTimeoutMs?: number;
 }

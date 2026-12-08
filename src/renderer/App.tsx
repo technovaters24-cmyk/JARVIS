@@ -255,7 +255,10 @@ export const App: React.FC = () => {
       timestamp: nowTime,
     };
 
-    if (window.jarvisAPI?.sendMessageStream && window.jarvisAPI?.onChatStreamEvent) {
+    if (
+      typeof window.jarvisAPI?.sendMessageStream === 'function' &&
+      typeof window.jarvisAPI?.onChatStreamEvent === 'function'
+    ) {
       const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const placeholderId = `jarvis-stream-${requestId}`;
       const placeholderMsg: ChatMessage = {

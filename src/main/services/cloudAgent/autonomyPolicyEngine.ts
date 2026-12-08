@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import * as fs from 'fs';
 import * as path from 'path';
 
 export type AutonomyPermissionLevel =
@@ -7,10 +8,21 @@ export type AutonomyPermissionLevel =
   | 'APPROVAL_REQUIRED'
   | 'PROHIBITED';
 
+export interface ApprovalAuditEntry {
+  approvalId: string;
+  toolId: string;
+  paramsHash: string;
+  taskId?: string;
+  decision: 'APPROVED' | 'DENIED' | 'REPLAY_BLOCKED' | 'EXPIRED' | 'PARAM_MISMATCH' | 'TASK_MISMATCH';
+  timestamp: string;
+}
+
 export interface PolicyEvaluationContext {
   authorizedRoots: string[];
+  taskId?: string;
   approvalToken?: {
     approvalId: string;
+    taskId?: string;
     paramsHash: string;
     expiresAtMs: number;
     approved: boolean;
@@ -55,6 +67,27 @@ export function canonicalToolArgsHash(toolId: string, args: Record<string, unkno
     .digest('hex');
 }
 
+function resolveRealWithExistingAncestor(target: string): string {
+  const resolved = path.resolve(target);
+  const parts: string[] = [];
+  let cur = resolved;
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    parts.unshift(path.basename(cur));
+    cur = parent;
+  }
+  const realBase = fs.existsSync(cur) ? fs.realpathSync(cur) : cur;
+  return path.join(realBase, ...parts);
+}
+
+function normalizeForPlatform(p: string): string {
+  const norm = path.normalize(p);
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+const WINDOWS_RESERVED_NAMES = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+
 export function resolveAuthorizedPath(
   targetPath: string,
   authorizedRoots: string[]
@@ -64,10 +97,22 @@ export function resolveAuthorizedPath(
     return { valid: false, reason: 'Invalid empty or null-byte path.' };
   }
 
+  // Reject Windows device paths (\\.\, \\?\) and UNC network shares (\\server\share)
+  if (/^\\\\/.test(raw)) {
+    return { valid: false, reason: 'Device paths and UNC network paths are prohibited.' };
+  }
+
   // Block NTFS alternate data streams (except drive letter colon at index 1)
   const colonIdx = raw.indexOf(':', 2);
   if (colonIdx !== -1) {
     return { valid: false, reason: 'Alternate data stream colon syntax is prohibited.' };
+  }
+
+  const segments = raw.split(/[\\/]+/).filter(Boolean);
+  for (const seg of segments) {
+    if (WINDOWS_RESERVED_NAMES.test(seg)) {
+      return { valid: false, reason: `Reserved Windows device name '${seg}' is prohibited.` };
+    }
   }
 
   for (const pat of SENSITIVE_PATH_PATTERNS) {
@@ -76,19 +121,18 @@ export function resolveAuthorizedPath(
     }
   }
 
-  const normalized = path.resolve(raw);
+  const normalized = resolveRealWithExistingAncestor(raw);
   for (const pat of SENSITIVE_PATH_PATTERNS) {
     if (pat.test(normalized)) {
       return { valid: false, reason: `Access to sensitive system path '${normalized}' is prohibited.` };
     }
   }
 
+  const cmpTarget = normalizeForPlatform(normalized);
   for (const root of authorizedRoots) {
-    const resolvedRoot = path.resolve(root);
-    if (
-      normalized === resolvedRoot ||
-      normalized.startsWith(resolvedRoot + path.sep)
-    ) {
+    const resolvedRoot = resolveRealWithExistingAncestor(root);
+    const cmpRoot = normalizeForPlatform(resolvedRoot);
+    if (cmpTarget === cmpRoot || cmpTarget.startsWith(cmpRoot + path.sep)) {
       return { valid: true, resolved: normalized };
     }
   }
@@ -105,6 +149,16 @@ export function resolveAuthorizedPath(
  */
 export class AutonomyPolicyEngine {
   private readonly consumedApprovalIds = new Set<string>();
+  private readonly auditLog: ApprovalAuditEntry[] = [];
+
+  public getAuditLog(limit = 50): ApprovalAuditEntry[] {
+    return this.auditLog.slice(-limit).reverse();
+  }
+
+  private recordAudit(entry: ApprovalAuditEntry): void {
+    this.auditLog.push(entry);
+    if (this.auditLog.length > 200) this.auditLog.shift();
+  }
 
   public classifyTool(toolId: string, declaredLevel: AutonomyPermissionLevel): AutonomyPermissionLevel {
     const id = toolId.trim().toLowerCase();
@@ -187,6 +241,14 @@ export class AutonomyPolicyEngine {
     }
 
     if (this.consumedApprovalIds.has(tok.approvalId)) {
+      this.recordAudit({
+        approvalId: tok.approvalId,
+        toolId,
+        paramsHash: tok.paramsHash,
+        taskId: ctx.taskId,
+        decision: 'REPLAY_BLOCKED',
+        timestamp: new Date().toISOString(),
+      });
       return {
         allowed: false,
         level: 'APPROVAL_REQUIRED',
@@ -196,7 +258,33 @@ export class AutonomyPolicyEngine {
       };
     }
 
+    if (ctx.taskId && tok.taskId && tok.taskId !== ctx.taskId) {
+      this.recordAudit({
+        approvalId: tok.approvalId,
+        toolId,
+        paramsHash: tok.paramsHash,
+        taskId: ctx.taskId,
+        decision: 'TASK_MISMATCH',
+        timestamp: new Date().toISOString(),
+      });
+      return {
+        allowed: false,
+        level: 'APPROVAL_REQUIRED',
+        requiresApproval: true,
+        reason: `Approval bound to task '${tok.taskId}', rejected for '${ctx.taskId}'.`,
+        errorCode: 'ERR_APPROVAL_TASK_MISMATCH',
+      };
+    }
+
     if (Date.now() > tok.expiresAtMs) {
+      this.recordAudit({
+        approvalId: tok.approvalId,
+        toolId,
+        paramsHash: tok.paramsHash,
+        taskId: ctx.taskId,
+        decision: 'EXPIRED',
+        timestamp: new Date().toISOString(),
+      });
       return {
         allowed: false,
         level: 'APPROVAL_REQUIRED',
@@ -207,6 +295,14 @@ export class AutonomyPolicyEngine {
     }
 
     if (!tok.approved) {
+      this.recordAudit({
+        approvalId: tok.approvalId,
+        toolId,
+        paramsHash: tok.paramsHash,
+        taskId: ctx.taskId,
+        decision: 'DENIED',
+        timestamp: new Date().toISOString(),
+      });
       return {
         allowed: false,
         level: 'APPROVAL_REQUIRED',
@@ -218,6 +314,14 @@ export class AutonomyPolicyEngine {
 
     const expectedHash = canonicalToolArgsHash(toolId, args);
     if (tok.paramsHash !== expectedHash) {
+      this.recordAudit({
+        approvalId: tok.approvalId,
+        toolId,
+        paramsHash: tok.paramsHash,
+        taskId: ctx.taskId,
+        decision: 'PARAM_MISMATCH',
+        timestamp: new Date().toISOString(),
+      });
       return {
         allowed: false,
         level: 'APPROVAL_REQUIRED',
@@ -228,6 +332,14 @@ export class AutonomyPolicyEngine {
     }
 
     this.consumedApprovalIds.add(tok.approvalId);
+    this.recordAudit({
+      approvalId: tok.approvalId,
+      toolId,
+      paramsHash: tok.paramsHash,
+      taskId: ctx.taskId,
+      decision: 'APPROVED',
+      timestamp: new Date().toISOString(),
+    });
     return {
       allowed: true,
       level: 'APPROVAL_REQUIRED',

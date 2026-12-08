@@ -1,5 +1,5 @@
 import React from 'react';
-import { Shield, Radio, CheckCircle, AlertTriangle } from 'lucide-react';
+import { Shield, Radio, CheckCircle } from 'lucide-react';
 
 interface SystemStatusCardProps {
   threatLevel: string;

@@ -1,6 +1,8 @@
 import * as os from 'os';
 import * as path from 'path';
+import { execFile } from 'child_process';
 import { CloudConnectionManager } from '../cloudProtocol/cloudConnectionManager';
+import { CloudMessageDispatcher } from '../cloudAgent/cloudMessageDispatcher';
 import { LocalToolRegistry } from '../cloudAgent/localToolRegistry';
 import { TaskExecutionEngine, type CloudTaskRecord, type CloudTaskStepSpec } from '../cloudAgent/taskExecutionEngine';
 import { AuthenticatedNamedPipeServer } from './namedPipeServer';
@@ -10,6 +12,10 @@ export interface BackgroundAgentRuntimeOptions {
   pipeName: string;
   authToken: string;
   authorizedRoots: string[];
+  cloudEndpointUrl?: string;
+  cloudClientId?: string;
+  cloudAuthToken?: string;
+  autoConnectCloud?: boolean;
 }
 
 export class BackgroundAgentRuntime {
@@ -17,21 +23,50 @@ export class BackgroundAgentRuntime {
   public readonly registry: LocalToolRegistry;
   public readonly taskEngine: TaskExecutionEngine;
   public readonly cloudConnection: CloudConnectionManager;
+  public readonly dispatcher: CloudMessageDispatcher;
   private readonly pipeServer: AuthenticatedNamedPipeServer;
   private readonly runningTasks = new Map<string, Promise<CloudTaskRecord>>();
+  private readonly initialCloudConfig?: {
+    endpointUrl: string;
+    clientId: string;
+    authToken?: string;
+    autoConnect: boolean;
+  };
 
   constructor(options: BackgroundAgentRuntimeOptions) {
     this.registry = new LocalToolRegistry({
       authorizedRoots: options.authorizedRoots,
+      openUrl: async (validatedUrl: string) => {
+        if (process.platform === 'win32') {
+          await new Promise<void>((resolve, reject) => {
+            execFile('rundll32.exe', ['url.dll,FileProtocolHandler', validatedUrl], { timeout: 3000 }, (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          });
+        }
+      },
     });
     this.taskEngine = new TaskExecutionEngine(this.registry);
     this.cloudConnection = new CloudConnectionManager();
+    this.dispatcher = new CloudMessageDispatcher({
+      cloudConnection: this.cloudConnection,
+      registry: this.registry,
+      taskEngine: this.taskEngine,
+      runningTasks: this.runningTasks,
+    });
+
+    if (options.cloudEndpointUrl) {
+      this.initialCloudConfig = {
+        endpointUrl: options.cloudEndpointUrl,
+        clientId: options.cloudClientId || `win-agent-${process.pid}`,
+        authToken: options.cloudAuthToken,
+        autoConnect: Boolean(options.autoConnectCloud),
+      };
+    }
 
     this.cloudConnection.onMessage((env) => {
-      if (env.type === 'cloud.shutdown') {
-        const graceMs = Number((env.payload as { gracePeriodMs?: number })?.gracePeriodMs ?? 3000);
-        void this.taskEngine.handleCloudShutdown(this.runningTasks, graceMs);
-      }
+      void this.dispatcher.dispatch(env);
     });
 
     this.pipeServer = new AuthenticatedNamedPipeServer({
@@ -43,6 +78,17 @@ export class BackgroundAgentRuntime {
 
   public async start(): Promise<void> {
     await this.pipeServer.start();
+    if (this.initialCloudConfig?.autoConnect && this.initialCloudConfig.endpointUrl) {
+      void this.cloudConnection
+        .connect({
+          endpointUrl: this.initialCloudConfig.endpointUrl,
+          clientId: this.initialCloudConfig.clientId,
+          authToken: this.initialCloudConfig.authToken,
+        })
+        .catch(() => {
+          // Reconnect/error status exposed via getStatus()
+        });
+    }
   }
 
   public async stop(): Promise<void> {
@@ -78,6 +124,22 @@ export class BackgroundAgentRuntime {
         const steps = Array.isArray(params.steps) ? (params.steps as CloudTaskStepSpec[]) : [];
         this.taskEngine.createTask(taskId, goal, steps);
         const promise = this.taskEngine.executeTask(taskId);
+        this.runningTasks.set(taskId, promise);
+        try {
+          return await promise;
+        } finally {
+          this.runningTasks.delete(taskId);
+        }
+      }
+
+      case 'task.resume': {
+        const taskId = String(params.taskId || '');
+        const approval = {
+          approvalId: String(params.approvalId || ''),
+          approved: Boolean(params.approved),
+          paramsHash: String(params.paramsHash || ''),
+        };
+        const promise = this.taskEngine.resumeTask(taskId, approval);
         this.runningTasks.set(taskId, promise);
         try {
           return await promise;
@@ -129,7 +191,15 @@ if (require.main === module) {
     process.exit(1);
   }
 
-  const runtime = new BackgroundAgentRuntime({ pipeName, authToken, authorizedRoots });
+  const runtime = new BackgroundAgentRuntime({
+    pipeName,
+    authToken,
+    authorizedRoots,
+    cloudEndpointUrl: process.env.JARVIS_CLOUD_ENDPOINT || undefined,
+    autoConnectCloud: process.env.JARVIS_CLOUD_AUTOCONNECT === '1',
+  });
+  // Clear token from process.env after reading it into memory
+  delete process.env.JARVIS_AGENT_TOKEN;
   runtime
     .start()
     .then(() => {

@@ -1,5 +1,5 @@
-import React, { Component, ErrorInfo, ReactNode } from 'react';
-import { AlertTriangle, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Component, ErrorInfo, ReactNode } from 'react';
+import { RefreshCw, ShieldAlert } from 'lucide-react';
 import { soundFx } from './AudioSynthesizer';
 
 interface Props {

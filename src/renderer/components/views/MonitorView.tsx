@@ -1,6 +1,6 @@
 import React from 'react';
 import type { SystemTelemetry } from '@shared/types';
-import { Cpu, HardDrive, ShieldCheck, Activity, Terminal } from 'lucide-react';
+import { Cpu, HardDrive, ShieldCheck, Activity } from 'lucide-react';
 
 interface MonitorViewProps {
   telemetry: SystemTelemetry | null;

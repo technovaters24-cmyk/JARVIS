@@ -282,9 +282,12 @@ export interface ActionExecutionResultDTO {
 }
 
 export interface BackgroundAgentConfigDTO {
+  lifecycleMode: 'service' | 'ui';
+  uiCloseAction: 'hide_to_background' | 'exit_app';
   independentBackgroundExecution: boolean;
   startWithWindows: boolean;
   autoConnectCloud: boolean;
+  autoRestartWorker: boolean;
   shutdownPolicy: 'finish_approved_tasks' | 'cancel_immediately';
   reconnectBaseDelayMs: number;
   cloudEndpointUrl: string;
@@ -308,6 +311,8 @@ export interface BackgroundAgentStatusDTO {
   config: BackgroundAgentConfigDTO;
   cloudConnection: {
     state: string;
+    transportConnected: boolean;
+    authenticated: boolean;
     endpointUrl: string | null;
     sessionId: string | null;
     lastHeartbeatAt: string | null;
@@ -315,7 +320,16 @@ export interface BackgroundAgentStatusDTO {
     lastError: string | null;
   };
   cloudSession: CloudSessionStatusDTO;
-  tasks: Array<{ taskId: string; goal: string; state: string; updatedAt: string }>;
+  tasks: Array<{
+    taskId: string;
+    goal: string;
+    state: string;
+    completedStepIds?: string[];
+    steps?: Array<{ stepId: string }>;
+    pendingApproval?: { approvalId: string; stepId: string; toolName: string; reason: string };
+    error?: string;
+    updatedAt: string;
+  }>;
   lastError?: string;
 }
 

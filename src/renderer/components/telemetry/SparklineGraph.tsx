@@ -13,7 +13,6 @@ export const SparklineGraph: React.FC<SparklineGraphProps> = ({
   width = 160,
   height = 24,
   color = '#00f3ff',
-  fillColor = 'rgba(0, 243, 255, 0.12)',
 }) => {
   if (!data || data.length < 2) {
     return (

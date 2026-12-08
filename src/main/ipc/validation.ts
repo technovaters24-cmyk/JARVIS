@@ -231,9 +231,12 @@ export function validateBackgroundAgentConfigPatch(
   }
   const input = raw as Record<string, unknown>;
   const allowed = new Set([
+    'lifecycleMode',
+    'uiCloseAction',
     'independentBackgroundExecution',
     'startWithWindows',
     'autoConnectCloud',
+    'autoRestartWorker',
     'shutdownPolicy',
     'reconnectBaseDelayMs',
     'cloudEndpointUrl',
@@ -243,6 +246,24 @@ export function validateBackgroundAgentConfigPatch(
   }
 
   const patch: Partial<BackgroundAgentConfigDTO> = {};
+  if (input.lifecycleMode !== undefined) {
+    if (input.lifecycleMode !== 'service' && input.lifecycleMode !== 'ui') {
+      throw new Error('Invalid lifecycleMode.');
+    }
+    patch.lifecycleMode = input.lifecycleMode;
+  }
+  if (input.uiCloseAction !== undefined) {
+    if (input.uiCloseAction !== 'hide_to_background' && input.uiCloseAction !== 'exit_app') {
+      throw new Error('Invalid uiCloseAction.');
+    }
+    patch.uiCloseAction = input.uiCloseAction;
+  }
+  if (input.autoRestartWorker !== undefined) {
+    if (typeof input.autoRestartWorker !== 'boolean') {
+      throw new Error('autoRestartWorker must be boolean.');
+    }
+    patch.autoRestartWorker = input.autoRestartWorker;
+  }
   if (input.independentBackgroundExecution !== undefined) {
     if (typeof input.independentBackgroundExecution !== 'boolean') {
       throw new Error('independentBackgroundExecution must be boolean.');

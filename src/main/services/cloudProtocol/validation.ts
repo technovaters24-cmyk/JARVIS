@@ -8,6 +8,7 @@ const ALLOWED_TYPES: ReadonlySet<string> = new Set<CloudMessageType>([
   'client.register',
   'auth.challenge',
   'auth.verify',
+  'auth.ok',
   'heartbeat.ping',
   'heartbeat.pong',
   'chat.request',

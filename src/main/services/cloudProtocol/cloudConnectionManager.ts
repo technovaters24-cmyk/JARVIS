@@ -72,6 +72,12 @@ export class CloudConnectionManager {
     { resolve: (env: CloudEnvelope) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
   >();
 
+  private readonly seenAuthNonces = new Set<string>();
+  private authenticatedSessionId: string | null = null;
+  private pendingAuthSettle:
+    | { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    | null = null;
+
   constructor(options?: { wsFactory?: WebSocketFactory }) {
     this.wsFactory =
       options?.wsFactory ??
@@ -83,14 +89,22 @@ export class CloudConnectionManager {
   }
 
   public getStatus(): CloudConnectionStatusSnapshot {
+    const transportConnected = Boolean(this.ws && this.ws.readyState === 1);
+    const authenticated = this.state === 'CONNECTED' && Boolean(this.authenticatedSessionId);
     return {
       state: this.state,
+      transportConnected,
+      authenticated,
       endpointUrl: this.config?.endpointUrl ?? null,
       sessionId: this.sessionId,
       lastHeartbeatAt: this.lastHeartbeatAt,
       reconnectAttempt: this.reconnectAttempt,
       lastError: this.lastError,
     };
+  }
+
+  public isAuthenticated(): boolean {
+    return this.state === 'CONNECTED' && Boolean(this.authenticatedSessionId);
   }
 
   public onMessage(handler: (env: CloudEnvelope) => void): () => void {
@@ -124,6 +138,8 @@ export class CloudConnectionManager {
     this.clearTimers();
     this.manualDisconnect = false;
     this.shutdownRequested = false;
+    this.authenticatedSessionId = null;
+    this.seenAuthNonces.clear();
     this.config = { ...config };
     this.sessionId = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     this.setState('CONNECTING', null);
@@ -131,11 +147,18 @@ export class CloudConnectionManager {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       const timeoutMs = config.connectTimeoutMs ?? 10000;
+      const authTimeoutMs = config.authTimeoutMs ?? timeoutMs;
       const connectTimer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          this.setState('ERROR', `Connection timed out after ${timeoutMs}ms`);
-          reject(new Error(`Cloud connection timed out after ${timeoutMs}ms`));
+          this.pendingAuthSettle = null;
+          this.setState('ERROR', `Connection/authentication timed out after ${timeoutMs}ms`);
+          try {
+            this.ws?.close(4008, 'Auth timeout');
+          } catch {
+            // ignore
+          }
+          reject(new Error(`Cloud connection/authentication timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
 
@@ -143,8 +166,21 @@ export class CloudConnectionManager {
       this.ws = socket;
 
       socket.onopen = () => {
-        clearTimeout(connectTimer);
         this.reconnectAttempt = 0;
+        if (!config.authToken || !config.authToken.trim()) {
+          clearTimeout(connectTimer);
+          settled = true;
+          const errMsg = 'Cloud authentication failed: missing client token.';
+          this.setState('ERROR', errMsg);
+          try {
+            socket.close(4001, 'Missing token');
+          } catch {
+            // ignore
+          }
+          reject(new Error(errMsg));
+          return;
+        }
+
         this.setState('AUTHENTICATING', null);
 
         const regPayload: ClientRegisterPayload = {
@@ -156,12 +192,45 @@ export class CloudConnectionManager {
         };
         this.sendRaw(createCloudEnvelope('client.register', this.sessionId || 'pending', `reg-${Date.now()}`, regPayload));
 
-        if (!settled) {
-          settled = true;
-          this.setState('CONNECTED', null);
-          this.startHeartbeat();
-          resolve();
-        }
+        const authTimer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            this.pendingAuthSettle = null;
+            const errMsg = `Cloud authentication timed out after ${authTimeoutMs}ms`;
+            this.setState('ERROR', errMsg);
+            try {
+              socket.close(4008, 'Authentication timeout');
+            } catch {
+              // ignore
+            }
+            reject(new Error(errMsg));
+          }
+        }, authTimeoutMs);
+
+        this.pendingAuthSettle = {
+          resolve: () => {
+            if (!settled) {
+              clearTimeout(connectTimer);
+              clearTimeout(authTimer);
+              settled = true;
+              this.pendingAuthSettle = null;
+              this.setState('CONNECTED', null);
+              this.startHeartbeat();
+              resolve();
+            }
+          },
+          reject: (err: Error) => {
+            if (!settled) {
+              clearTimeout(connectTimer);
+              clearTimeout(authTimer);
+              settled = true;
+              this.pendingAuthSettle = null;
+              this.setState('ERROR', err.message);
+              reject(err);
+            }
+          },
+          timer: authTimer,
+        };
       };
 
       socket.onmessage = (ev) => {
@@ -212,11 +281,38 @@ export class CloudConnectionManager {
 
     const env = validation.envelope;
     if (env.type === 'auth.challenge') {
-      const nonce = String((env.payload as { nonce?: string }).nonce || '');
+      if (this.state !== 'AUTHENTICATING') {
+        this.lastError = 'Rejected unexpected auth.challenge outside AUTHENTICATING state.';
+        return;
+      }
+      const payload = env.payload as { nonce?: unknown; expiresAt?: unknown };
+      const nonce = typeof payload.nonce === 'string' ? payload.nonce.trim() : '';
+      const expiresAt = typeof payload.expiresAt === 'string' ? Date.parse(payload.expiresAt) : NaN;
+      if (!nonce || nonce.length < 8) {
+        const errMsg = 'Invalid auth challenge nonce.';
+        this.pendingAuthSettle?.reject(new Error(errMsg));
+        this.failAndClose(errMsg);
+        return;
+      }
+      if (!Number.isNaN(expiresAt) && Date.now() > expiresAt) {
+        const errMsg = 'Auth challenge expired.';
+        this.pendingAuthSettle?.reject(new Error(errMsg));
+        this.failAndClose(errMsg);
+        return;
+      }
+      if (this.seenAuthNonces.has(nonce)) {
+        const errMsg = 'Rejected duplicate or replayed auth challenge nonce.';
+        this.pendingAuthSettle?.reject(new Error(errMsg));
+        this.failAndClose(errMsg);
+        return;
+      }
+      this.seenAuthNonces.add(nonce);
+
       const secret = this.config?.authToken || '';
       if (!secret) {
-        this.setState('ERROR', 'Cloud authentication failed: missing client token.');
-        this.disconnect();
+        const errMsg = 'Cloud authentication failed: missing client token.';
+        this.pendingAuthSettle?.reject(new Error(errMsg));
+        this.failAndClose(errMsg);
         return;
       }
       const tokenDigest = crypto.createHmac('sha256', secret).update(nonce).digest('hex');
@@ -230,8 +326,17 @@ export class CloudConnectionManager {
       return;
     }
 
-    if (env.type === 'heartbeat.pong') {
-      this.lastHeartbeatAt = new Date().toISOString();
+    if (env.type === 'auth.ok') {
+      if (this.state === 'AUTHENTICATING') {
+        if (env.sessionId && this.sessionId && env.sessionId !== this.sessionId) {
+          const errMsg = `Rejected auth.ok for unexpected session '${env.sessionId}'.`;
+          this.pendingAuthSettle?.reject(new Error(errMsg));
+          this.failAndClose(errMsg);
+          return;
+        }
+        this.authenticatedSessionId = this.sessionId || env.sessionId || 'authenticated';
+        this.pendingAuthSettle?.resolve();
+      }
       return;
     }
 
@@ -243,6 +348,27 @@ export class CloudConnectionManager {
     if (env.type === 'error') {
       const errMsg = String((env.payload as { message?: string }).message || 'Cloud protocol error');
       this.lastError = errMsg;
+      if (this.state === 'AUTHENTICATING') {
+        this.pendingAuthSettle?.reject(new Error(errMsg));
+        this.failAndClose(errMsg);
+        return;
+      }
+    }
+
+    if (env.type !== 'error' && env.type !== 'cloud.shutdown') {
+      if (!this.isAuthenticated()) {
+        this.lastError = `Rejected '${env.type}' before authentication completed.`;
+        return;
+      }
+      if (this.authenticatedSessionId && env.sessionId && env.sessionId !== this.authenticatedSessionId) {
+        this.lastError = `Rejected '${env.type}' from unexpected session '${env.sessionId}'.`;
+        return;
+      }
+    }
+
+    if (env.type === 'heartbeat.pong') {
+      this.lastHeartbeatAt = new Date().toISOString();
+      return;
     }
 
     const pending = this.pendingCorrelations.get(env.correlationId);
@@ -324,6 +450,9 @@ export class CloudConnectionManager {
     payload: TReq,
     timeoutMs = 15000
   ): Promise<CloudEnvelope<TResp>> {
+    if (!this.isAuthenticated()) {
+      throw new Error(`Cannot send '${type}': cloud session is not authenticated.`);
+    }
     const correlationId = `corr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const env = createCloudEnvelope(type, this.sessionId || '', correlationId, payload);
     if (!this.sendRaw(env)) {
@@ -342,8 +471,32 @@ export class CloudConnectionManager {
     });
   }
 
+  private failAndClose(reason: string): void {
+    this.authenticatedSessionId = null;
+    this.seenAuthNonces.clear();
+    this.clearTimers();
+    if (this.ws) {
+      try {
+        this.ws.close(4003, 'Authentication failed');
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.setState('ERROR', reason);
+  }
+
   public disconnect(): void {
     this.manualDisconnect = true;
+    this.authenticatedSessionId = null;
+    this.seenAuthNonces.clear();
+    if (this.pendingAuthSettle) {
+      clearTimeout(this.pendingAuthSettle.timer);
+      this.pendingAuthSettle = null;
+    }
+    if (this.config?.authToken) {
+      this.config.authToken = undefined;
+    }
     this.clearTimers();
     if (this.ws) {
       try {

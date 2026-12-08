@@ -52,8 +52,22 @@ function createWindow(): void {
     mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   }
 
+  let explicitExit = false;
+
+  mainWindow.on('close', (event) => {
+    const cfg = backgroundAgentSupervisor.getConfig();
+    if (!explicitExit && cfg.lifecycleMode === 'service' && cfg.uiCloseAction === 'hide_to_background') {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
+  });
+
+  app.on('before-quit', () => {
+    explicitExit = true;
   });
 }
 
@@ -94,10 +108,15 @@ if (!gotTheLock) {
 
   app.on('will-quit', () => {
     globalShortcut.unregisterAll();
-    void backgroundAgentSupervisor.stopWorker();
+    void backgroundAgentSupervisor.onDesktopAppClosing();
   });
 
   app.on('window-all-closed', () => {
+    const cfg = backgroundAgentSupervisor.getConfig();
+    if (cfg.lifecycleMode === 'service' && cfg.uiCloseAction === 'hide_to_background') {
+      // Service mode keeps the background agent alive even if all HUD windows are closed/hidden
+      return;
+    }
     if (process.platform !== 'darwin') {
       app.quit();
     }
