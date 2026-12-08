@@ -281,6 +281,44 @@ export interface ActionExecutionResultDTO {
   durationMs: number;
 }
 
+export interface BackgroundAgentConfigDTO {
+  independentBackgroundExecution: boolean;
+  startWithWindows: boolean;
+  autoConnectCloud: boolean;
+  shutdownPolicy: 'finish_approved_tasks' | 'cancel_immediately';
+  reconnectBaseDelayMs: number;
+  cloudEndpointUrl: string;
+}
+
+export interface CloudSessionStatusDTO {
+  providerLabel: string;
+  state: string;
+  sessionId: string | null;
+  startedAt: string | null;
+  gpuAvailable: boolean;
+  capacityWarning?: string;
+  lastError?: string;
+}
+
+export interface BackgroundAgentStatusDTO {
+  running: boolean;
+  pid: number | null;
+  pipeName: string | null;
+  startedAt: string | null;
+  config: BackgroundAgentConfigDTO;
+  cloudConnection: {
+    state: string;
+    endpointUrl: string | null;
+    sessionId: string | null;
+    lastHeartbeatAt: string | null;
+    reconnectAttempt: number;
+    lastError: string | null;
+  };
+  cloudSession: CloudSessionStatusDTO;
+  tasks: Array<{ taskId: string; goal: string; state: string; updatedAt: string }>;
+  lastError?: string;
+}
+
 export interface SetKeyResult {
   success: boolean;
   error?: string;
@@ -335,6 +373,13 @@ export interface JarvisAPI {
   executeAutomationAction: (actionName: string, args: Record<string, unknown>, reason?: string) => Promise<ActionExecutionResultDTO>;
   onActionApprovalRequest: (callback: (prompt: ActionApprovalPromptDTO) => void) => () => void;
   respondActionApproval: (approvalId: string, approved: boolean) => Promise<boolean>;
+
+  // Cloud Brain & Windows Background Agent Operations
+  getBackgroundAgentStatus: () => Promise<BackgroundAgentStatusDTO>;
+  setBackgroundAgentConfig: (config: Partial<BackgroundAgentConfigDTO>) => Promise<BackgroundAgentConfigDTO>;
+  startBackgroundAgent: () => Promise<boolean>;
+  stopBackgroundAgent: () => Promise<boolean>;
+  controlCloudSession: (action: 'start' | 'stop' | 'restart') => Promise<CloudSessionStatusDTO>;
 }
 
 declare global {

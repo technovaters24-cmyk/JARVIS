@@ -1,6 +1,13 @@
 import type { IpcMainInvokeEvent, BrowserWindow } from 'electron';
-import type { AIProviderId, LocalBackendConfig, ProviderConfig, VoiceConfigDTO } from '../../shared/types';
+import type {
+  AIProviderId,
+  BackgroundAgentConfigDTO,
+  LocalBackendConfig,
+  ProviderConfig,
+  VoiceConfigDTO,
+} from '../../shared/types';
 import { validateLocalBackendConfig } from '../services/localBackend/validation';
+import { isSecureCloudEndpoint } from '../services/cloudProtocol/cloudConnectionManager';
 
 const VALID_VOICE_MODES: ReadonlySet<string> = new Set(['CINEMATIC', 'NATURAL']);
 const VALID_ACTIVATION_METHODS: ReadonlySet<string> = new Set(['push_to_talk', 'wake_word']);
@@ -213,5 +220,74 @@ export function validateVoiceConfigPatch(raw: unknown): Partial<VoiceConfigDTO> 
     patch.autoSpeak = input.autoSpeak;
   }
 
+  return patch;
+}
+
+export function validateBackgroundAgentConfigPatch(
+  raw: unknown
+): Partial<BackgroundAgentConfigDTO> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid background agent config payload.');
+  }
+  const input = raw as Record<string, unknown>;
+  const allowed = new Set([
+    'independentBackgroundExecution',
+    'startWithWindows',
+    'autoConnectCloud',
+    'shutdownPolicy',
+    'reconnectBaseDelayMs',
+    'cloudEndpointUrl',
+  ]);
+  for (const key of Object.keys(input)) {
+    if (!allowed.has(key)) throw new Error(`Unknown background agent config key '${key}'.`);
+  }
+
+  const patch: Partial<BackgroundAgentConfigDTO> = {};
+  if (input.independentBackgroundExecution !== undefined) {
+    if (typeof input.independentBackgroundExecution !== 'boolean') {
+      throw new Error('independentBackgroundExecution must be boolean.');
+    }
+    patch.independentBackgroundExecution = input.independentBackgroundExecution;
+  }
+  if (input.startWithWindows !== undefined) {
+    if (typeof input.startWithWindows !== 'boolean') {
+      throw new Error('startWithWindows must be boolean.');
+    }
+    patch.startWithWindows = input.startWithWindows;
+  }
+  if (input.autoConnectCloud !== undefined) {
+    if (typeof input.autoConnectCloud !== 'boolean') {
+      throw new Error('autoConnectCloud must be boolean.');
+    }
+    patch.autoConnectCloud = input.autoConnectCloud;
+  }
+  if (input.shutdownPolicy !== undefined) {
+    if (input.shutdownPolicy !== 'finish_approved_tasks' && input.shutdownPolicy !== 'cancel_immediately') {
+      throw new Error('Invalid shutdownPolicy.');
+    }
+    patch.shutdownPolicy = input.shutdownPolicy;
+  }
+  if (input.reconnectBaseDelayMs !== undefined) {
+    if (
+      typeof input.reconnectBaseDelayMs !== 'number' ||
+      !Number.isFinite(input.reconnectBaseDelayMs) ||
+      input.reconnectBaseDelayMs < 200 ||
+      input.reconnectBaseDelayMs > 60000
+    ) {
+      throw new Error('reconnectBaseDelayMs must be between 200 and 60000.');
+    }
+    patch.reconnectBaseDelayMs = input.reconnectBaseDelayMs;
+  }
+  if (input.cloudEndpointUrl !== undefined) {
+    if (typeof input.cloudEndpointUrl !== 'string') {
+      throw new Error('cloudEndpointUrl must be a string.');
+    }
+    const trimmed = input.cloudEndpointUrl.trim();
+    if (trimmed.length > 0) {
+      const check = isSecureCloudEndpoint(trimmed);
+      if (!check.valid) throw new Error(check.reason || 'Invalid cloudEndpointUrl.');
+    }
+    patch.cloudEndpointUrl = trimmed;
+  }
   return patch;
 }

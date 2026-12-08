@@ -43,4 +43,10 @@ export const IPC_CHANNELS = {
   AUTOMATION_EXECUTE: 'jarvis:automation:execute',
   AUTOMATION_APPROVAL_REQUEST: 'jarvis:automation:approval-request',
   AUTOMATION_APPROVAL_RESPONSE: 'jarvis:automation:approval-response',
+
+  BG_AGENT_STATUS: 'jarvis:bg-agent:status',
+  BG_AGENT_SET_CONFIG: 'jarvis:bg-agent:set-config',
+  BG_AGENT_START: 'jarvis:bg-agent:start',
+  BG_AGENT_STOP: 'jarvis:bg-agent:stop',
+  CLOUD_SESSION_CONTROL: 'jarvis:cloud:session-control',
 } as const;

@@ -22,6 +22,9 @@ import type {
   AutomationStatusDTO,
   ActionApprovalPromptDTO,
   ActionExecutionResultDTO,
+  BackgroundAgentConfigDTO,
+  BackgroundAgentStatusDTO,
+  CloudSessionStatusDTO,
 } from '../shared/types';
 
 // Inlined IPC channel constants for strict sandboxed preload compatibility
@@ -68,6 +71,12 @@ const IPC = {
   AUTOMATION_EXECUTE: 'jarvis:automation:execute',
   AUTOMATION_APPROVAL_REQUEST: 'jarvis:automation:approval-request',
   AUTOMATION_APPROVAL_RESPONSE: 'jarvis:automation:approval-response',
+
+  BG_AGENT_STATUS: 'jarvis:bg-agent:status',
+  BG_AGENT_SET_CONFIG: 'jarvis:bg-agent:set-config',
+  BG_AGENT_START: 'jarvis:bg-agent:start',
+  BG_AGENT_STOP: 'jarvis:bg-agent:stop',
+  CLOUD_SESSION_CONTROL: 'jarvis:cloud:session-control',
 } as const;
 
 const api: JarvisAPI = {
@@ -207,6 +216,24 @@ const api: JarvisAPI = {
   },
   respondActionApproval: async (approvalId: string, approved: boolean): Promise<boolean> => {
     return await ipcRenderer.invoke(IPC.AUTOMATION_APPROVAL_RESPONSE, approvalId, approved);
+  },
+
+  getBackgroundAgentStatus: async (): Promise<BackgroundAgentStatusDTO> => {
+    return await ipcRenderer.invoke(IPC.BG_AGENT_STATUS);
+  },
+  setBackgroundAgentConfig: async (
+    config: Partial<BackgroundAgentConfigDTO>
+  ): Promise<BackgroundAgentConfigDTO> => {
+    return await ipcRenderer.invoke(IPC.BG_AGENT_SET_CONFIG, config);
+  },
+  startBackgroundAgent: async (): Promise<boolean> => {
+    return await ipcRenderer.invoke(IPC.BG_AGENT_START);
+  },
+  stopBackgroundAgent: async (): Promise<boolean> => {
+    return await ipcRenderer.invoke(IPC.BG_AGENT_STOP);
+  },
+  controlCloudSession: async (action: 'start' | 'stop' | 'restart'): Promise<CloudSessionStatusDTO> => {
+    return await ipcRenderer.invoke(IPC.CLOUD_SESSION_CONTROL, action);
   },
 };
 

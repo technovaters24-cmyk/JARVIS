@@ -9,10 +9,12 @@ import { aiProviderManager } from '../services/aiProviderManager';
 import { aiConfigService } from '../services/aiConfigService';
 import { voiceManagerService } from '../services/voice/voiceManager';
 import { DesktopAutomationService } from '../services/automation/desktopAutomationService';
+import { backgroundAgentSupervisor } from '../services/backgroundAgent/backgroundAgentSupervisor';
 import { SqliteMemoryStore } from '../services/memory';
 import {
   assertTrustedIpcSender,
   isValidAIProviderId,
+  validateBackgroundAgentConfigPatch,
   validateChatInput,
   validateProviderConfigPatch,
   validateVoiceConfigPatch,
@@ -373,6 +375,37 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
       return automationService.resolveApproval(approvalId, approved);
     }
   );
+
+  // Cloud Brain & Windows Background Agent Operations
+  ipcMain.handle(IPC_CHANNELS.BG_AGENT_STATUS, async (event) => {
+    assertTrustedIpcSender(event, mainWindow);
+    return await backgroundAgentSupervisor.getStatus();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.BG_AGENT_SET_CONFIG, (event, rawConfig: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    const validatedPatch = validateBackgroundAgentConfigPatch(rawConfig);
+    return backgroundAgentSupervisor.updateConfig(validatedPatch);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.BG_AGENT_START, async (event) => {
+    assertTrustedIpcSender(event, mainWindow);
+    return await backgroundAgentSupervisor.startWorker();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.BG_AGENT_STOP, async (event) => {
+    assertTrustedIpcSender(event, mainWindow);
+    await backgroundAgentSupervisor.stopWorker();
+    return true;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CLOUD_SESSION_CONTROL, async (event, action: unknown) => {
+    assertTrustedIpcSender(event, mainWindow);
+    if (action !== 'start' && action !== 'stop' && action !== 'restart') {
+      throw new Error(`Invalid cloud session control action '${String(action)}'.`);
+    }
+    return await backgroundAgentSupervisor.controlCloudSession(action);
+  });
 
   // Broadcast telemetry update stream every 2 seconds
   const telemetryInterval = setInterval(() => {

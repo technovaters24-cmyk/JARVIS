@@ -36,6 +36,7 @@ import type {
   MemoryFactDTO,
   QuarantinedRecordDTO,
   AutomationStatusDTO,
+  BackgroundAgentStatusDTO,
 } from '@shared/types';
 
 interface SettingsViewProps {
@@ -151,6 +152,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [memoryNotice, setMemoryNotice] = useState<string | null>(null);
   const [automationStatus, setAutomationStatus] = useState<AutomationStatusDTO | null>(null);
   const [automationNotice, setAutomationNotice] = useState<string | null>(null);
+  const [bgAgentStatus, setBgAgentStatus] = useState<BackgroundAgentStatusDTO | null>(null);
+  const [cloudEndpointInput, setCloudEndpointInput] = useState('');
+  const [bgAgentNotice, setBgAgentNotice] = useState<string | null>(null);
 
   const fetchAIStatus = async () => {
     try {
@@ -186,6 +190,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       if (window.jarvisAPI?.getAutomationStatus) {
         setAutomationStatus(await window.jarvisAPI.getAutomationStatus());
+      }
+      if (window.jarvisAPI?.getBackgroundAgentStatus) {
+        const bg = await window.jarvisAPI.getBackgroundAgentStatus();
+        setBgAgentStatus(bg);
+        setCloudEndpointInput(bg.config.cloudEndpointUrl || '');
       }
     } catch {
       // ignore initial load errors
@@ -1518,6 +1527,150 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
           {automationNotice && (
             <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#00ffaa' }}>{automationNotice}</div>
+          )}
+        </div>
+      )}
+
+      {/* CLOUD BRAIN & WINDOWS BACKGROUND AGENT DECK */}
+      {bgAgentStatus && (
+        <div
+          className="hud-panel hud-corner-cut-sm"
+          style={{
+            padding: '18px 20px',
+            backgroundColor: 'rgba(6, 14, 25, 0.8)',
+            border: '1px solid rgba(0, 243, 255, 0.25)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Server size={18} color={bgAgentStatus.running ? '#00ffaa' : '#ffaa00'} />
+              <h4 style={{ fontFamily: 'var(--font-orbitron)', fontSize: '13px', color: '#e6f9ff' }}>
+                CLOUD BRAIN & WINDOWS BACKGROUND AGENT
+              </h4>
+            </div>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await window.jarvisAPI.controlCloudSession('start');
+                  setBgAgentNotice(res.lastError || `Cloud session: ${res.state}`);
+                  await fetchMission06Statuses();
+                }}
+                style={{ padding: '4px 8px', background: 'rgba(0,255,170,0.12)', border: '1px solid #00ffaa', color: '#00ffaa', fontFamily: 'var(--font-mono)', fontSize: '10px', cursor: 'pointer' }}
+              >
+                START CLOUD BRAIN
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await window.jarvisAPI.controlCloudSession('stop');
+                  setBgAgentNotice(`Cloud session: ${res.state}`);
+                  await fetchMission06Statuses();
+                }}
+                style={{ padding: '4px 8px', background: 'rgba(255,170,0,0.12)', border: '1px solid #ffaa00', color: '#ffdd88', fontFamily: 'var(--font-mono)', fontSize: '10px', cursor: 'pointer' }}
+              >
+                STOP CLOUD BRAIN
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = bgAgentStatus.running
+                    ? await window.jarvisAPI.stopBackgroundAgent()
+                    : await window.jarvisAPI.startBackgroundAgent();
+                  setBgAgentNotice(
+                    ok
+                      ? bgAgentStatus.running
+                        ? 'Background agent stopped.'
+                        : 'Background agent worker started on Named Pipe.'
+                      : 'Failed to start background agent worker.'
+                  );
+                  await fetchMission06Statuses();
+                }}
+                style={{ padding: '4px 8px', background: 'rgba(0,243,255,0.12)', border: '1px solid #00f3ff', color: '#00f3ff', fontFamily: 'var(--font-mono)', fontSize: '10px', cursor: 'pointer' }}
+              >
+                {bgAgentStatus.running ? 'STOP AGENT' : 'START AGENT'}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#7ba9c2' }}>
+            AGENT: {bgAgentStatus.running ? `RUNNING (PID ${bgAgentStatus.pid})` : 'STOPPED'} | CLOUD LINK: {bgAgentStatus.cloudConnection.state} | HOST SESSION: {bgAgentStatus.cloudSession.state} ({bgAgentStatus.cloudSession.providerLabel}) | TASKS: {bgAgentStatus.tasks.length}
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await window.jarvisAPI.setBackgroundAgentConfig({ cloudEndpointUrl: cloudEndpointInput.trim() });
+                setBgAgentNotice('Cloud endpoint saved.');
+                await fetchMission06Statuses();
+              } catch (err: any) {
+                setBgAgentNotice(err?.message || 'Invalid cloud endpoint URL.');
+              }
+            }}
+            style={{ display: 'flex', gap: '8px' }}
+          >
+            <input
+              type="text"
+              value={cloudEndpointInput}
+              onChange={(e) => setCloudEndpointInput(e.target.value)}
+              placeholder="https://cloud-brain.example.com (optional HTTPS/WSS endpoint)"
+              style={{ flex: 1, background: 'rgba(2,5,10,0.8)', border: '1px solid rgba(0,243,255,0.25)', padding: '6px 10px', color: '#fff', fontFamily: 'var(--font-mono)', fontSize: '11px' }}
+            />
+            <button
+              type="submit"
+              style={{ padding: '6px 12px', background: 'rgba(0,243,255,0.15)', border: '1px solid #00f3ff', color: '#e6f9ff', fontFamily: 'var(--font-orbitron)', fontSize: '10px', cursor: 'pointer' }}
+            >
+              SAVE CLOUD URL
+            </button>
+          </form>
+
+          <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#8ec7de' }}>
+            <label>
+              <input
+                type="checkbox"
+                checked={bgAgentStatus.config.startWithWindows}
+                onChange={async (e) => {
+                  await window.jarvisAPI.setBackgroundAgentConfig({ startWithWindows: e.target.checked });
+                  await fetchMission06Statuses();
+                }}
+              />{' '}
+              Start with Windows (App Config Default)
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={bgAgentStatus.config.autoConnectCloud}
+                onChange={async (e) => {
+                  await window.jarvisAPI.setBackgroundAgentConfig({ autoConnectCloud: e.target.checked });
+                  await fetchMission06Statuses();
+                }}
+              />{' '}
+              Auto-Connect Cloud
+            </label>
+            <label>
+              Shutdown Policy:{' '}
+              <select
+                value={bgAgentStatus.config.shutdownPolicy}
+                onChange={async (e) => {
+                  await window.jarvisAPI.setBackgroundAgentConfig({
+                    shutdownPolicy: e.target.value as 'finish_approved_tasks' | 'cancel_immediately',
+                  });
+                  await fetchMission06Statuses();
+                }}
+                style={{ background: '#030810', color: '#00f3ff', border: '1px solid rgba(0,243,255,0.3)', fontSize: '10px' }}
+              >
+                <option value="finish_approved_tasks">Finish Approved Tasks</option>
+                <option value="cancel_immediately">Cancel Immediately</option>
+              </select>
+            </label>
+          </div>
+
+          {bgAgentNotice && (
+            <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: '#00f3ff' }}>{bgAgentNotice}</div>
           )}
         </div>
       )}

@@ -1,6 +1,7 @@
 import { app, BrowserWindow, shell, globalShortcut } from 'electron';
 import * as path from 'path';
 import { registerIpcHandlers } from './ipc/handlers';
+import { backgroundAgentSupervisor } from './services/backgroundAgent/backgroundAgentSupervisor';
 
 let mainWindow: BrowserWindow | null = null;
 const isDev = process.env.NODE_ENV === 'development';
@@ -93,6 +94,7 @@ if (!gotTheLock) {
 
   app.on('will-quit', () => {
     globalShortcut.unregisterAll();
+    void backgroundAgentSupervisor.stopWorker();
   });
 
   app.on('window-all-closed', () => {
