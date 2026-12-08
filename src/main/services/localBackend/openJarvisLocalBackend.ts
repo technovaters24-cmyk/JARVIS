@@ -1,4 +1,11 @@
 import type { LocalBackendConfig, LocalBackendHealth, LocalBackendKind } from '../../../shared/types';
+import type {
+  NormalizedToolCall,
+  ProviderToolDefinition,
+  ToolCompletionResult,
+  ToolTurnMessage,
+} from '../agents/toolSchema';
+import { decodeWireToolName, encodeWireToolName } from '../providers/types';
 import {
   DEFAULT_LOCAL_BACKEND_CONFIG,
   type ILocalInferenceBackend,
@@ -734,6 +741,162 @@ export class OpenJarvisLocalBackend implements ILocalInferenceBackend {
       }
     } finally {
       reader.releaseLock();
+    }
+  }
+
+  public async generateWithTools(
+    messages: ToolTurnMessage[],
+    tools: ProviderToolDefinition[],
+    options?: { model?: string; timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<ToolCompletionResult> {
+    const config = this.getConfig();
+    if (!config.enabled) {
+      return {
+        success: false,
+        content: 'Local AI backend is disabled.',
+        toolCalls: [],
+        subsystems: ['LOCAL_BACKEND_DISABLED'],
+      };
+    }
+
+    const validation = this.validateConfig();
+    if (!validation.valid || !validation.normalizedBaseUrl) {
+      return {
+        success: false,
+        content: validation.errors.join(' ') || 'Invalid local backend configuration.',
+        toolCalls: [],
+        subsystems: ['LOCAL_INVALID_CONFIG'],
+      };
+    }
+
+    const endpoints = getEndpointsForKind(config.kind);
+    const targetModel = options?.model?.trim() || config.model;
+    const timeoutMs = options?.timeoutMs ?? config.timeoutMs;
+
+    const wireMessages = messages.map((m) => {
+      if (m.role === 'assistant') {
+        return {
+          role: 'assistant',
+          content: m.content || (endpoints.isOllamaNative ? '' : null),
+          ...(m.toolCalls && m.toolCalls.length > 0
+            ? {
+                tool_calls: m.toolCalls.map((tc) => ({
+                  id: tc.id,
+                  type: 'function',
+                  function: {
+                    name: encodeWireToolName(tc.name),
+                    arguments: endpoints.isOllamaNative ? tc.arguments : JSON.stringify(tc.arguments),
+                  },
+                })),
+              }
+            : {}),
+        };
+      }
+      if (m.role === 'tool') {
+        return endpoints.isOllamaNative
+          ? { role: 'tool', content: m.content }
+          : { role: 'tool', tool_call_id: m.toolCallId, name: encodeWireToolName(m.toolName), content: m.content };
+      }
+      return { role: m.role, content: m.content };
+    });
+
+    const wireTools = tools.map((t) => ({
+      type: 'function',
+      function: {
+        name: encodeWireToolName(t.name),
+        description: t.description,
+        parameters: t.parameters,
+      },
+    }));
+
+    const body: Record<string, unknown> = endpoints.isOllamaNative
+      ? {
+          model: targetModel,
+          messages: wireMessages,
+          stream: false,
+          ...(wireTools.length > 0 ? { tools: wireTools } : {}),
+          options: { temperature: 0.4, num_predict: 1024 },
+        }
+      : {
+          model: targetModel,
+          messages: wireMessages,
+          temperature: 0.4,
+          max_tokens: 1024,
+          ...(wireTools.length > 0 ? { tools: wireTools, tool_choice: 'auto' } : {}),
+        };
+
+    try {
+      const response = await this.fetchWithTimeout(
+        `${validation.normalizedBaseUrl}${endpoints.chatPath}`,
+        {
+          method: 'POST',
+          headers: this.buildHeaders(config),
+          body: JSON.stringify(body),
+        },
+        timeoutMs,
+        options?.signal
+      );
+
+      if (!response.ok) {
+        const text = await this.readBoundedText(response, 64 * 1024).catch(() => '');
+        const err = classifyHttpError(response.status, text);
+        return {
+          success: false,
+          statusCode: response.status,
+          isAuthError: err.code === 'AUTH_ERROR',
+          isTemporaryServerError: err.retryable,
+          content:
+            response.status === 400 && tools.length > 0
+              ? `Local model '${targetModel}' rejected structured tool calling (HTTP 400): ${err.rawError || err.message}`
+              : err.message,
+          toolCalls: [],
+          rawError: err.rawError,
+          subsystems: [`LOCAL_${err.code}`],
+        };
+      }
+
+      const rawText = await this.readBoundedText(response, MAX_LOCAL_RESPONSE_BYTES);
+      const data = JSON.parse(rawText) as Record<string, any>;
+      const msg = endpoints.isOllamaNative ? data?.message : data?.choices?.[0]?.message;
+      const content = typeof msg?.content === 'string' ? msg.content.trim() : '';
+      const rawCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+      const toolCalls: NormalizedToolCall[] = [];
+
+      for (let i = 0; i < rawCalls.length; i++) {
+        const tc = rawCalls[i];
+        const fnName = tc?.function?.name;
+        if (typeof fnName !== 'string' || !fnName.trim()) continue;
+        let argsObj: Record<string, unknown> = {};
+        const rawArgs = tc?.function?.arguments;
+        if (typeof rawArgs === 'string' && rawArgs.trim()) {
+          argsObj = JSON.parse(rawArgs);
+        } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+          argsObj = rawArgs as Record<string, unknown>;
+        }
+        toolCalls.push({
+          id: typeof tc.id === 'string' && tc.id ? tc.id : `local-tc-${Date.now()}-${i}`,
+          name: decodeWireToolName(fnName),
+          arguments: argsObj,
+        });
+      }
+
+      return {
+        success: true,
+        statusCode: 200,
+        content,
+        toolCalls,
+        subsystems: ['LOCAL_INFERENCE_ENGINE', `BACKEND_${config.kind.toUpperCase()}`],
+      };
+    } catch (err: unknown) {
+      const netErr = classifyNetworkError(err, timeoutMs);
+      return {
+        success: false,
+        isTemporaryServerError: netErr.retryable,
+        content: netErr.message,
+        toolCalls: [],
+        rawError: netErr.rawError,
+        subsystems: [`LOCAL_${netErr.code}`],
+      };
     }
   }
 }

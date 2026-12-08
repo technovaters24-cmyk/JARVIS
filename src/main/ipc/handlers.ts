@@ -15,8 +15,9 @@ import {
   isValidAIProviderId,
   validateChatInput,
   validateProviderConfigPatch,
+  validateVoiceConfigPatch,
 } from './validation';
-import type { CloudProviderId, VoiceConfigDTO } from '../../shared/types';
+import type { CloudProviderId } from '../../shared/types';
 
 export function registerIpcHandlers(mainWindow: BrowserWindow): void {
   const automationService = new DesktopAutomationService({
@@ -33,7 +34,15 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
       await shell.openExternal(url);
     },
     openApprovedApp: async (appKey: string) => {
-      const exe = appKey === 'notepad' ? 'notepad.exe' : 'calc.exe';
+      const exeMap: Record<string, string> = {
+        notepad: 'notepad.exe',
+        calc: 'calc.exe',
+        mspaint: 'mspaint.exe',
+      };
+      const exe = exeMap[appKey];
+      if (!exe) {
+        throw new Error(`Unsupported approved app '${appKey}'.`);
+      }
       execFile(exe, [], { windowsHide: false });
       return `Launched ${exe}`;
     },
@@ -59,6 +68,7 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
       mainWindow.webContents.send(IPC_CHANNELS.AUTOMATION_APPROVAL_REQUEST, prompt);
     }
   });
+  chatService.setAutomationService(automationService);
   // Window management
   ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, (event) => {
     assertTrustedIpcSender(event, mainWindow);
@@ -295,10 +305,8 @@ export function registerIpcHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle(IPC_CHANNELS.VOICE_SET_CONFIG, (event, rawConfig: unknown) => {
     assertTrustedIpcSender(event, mainWindow);
-    if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
-      return voiceManagerService.getConfig();
-    }
-    return voiceManagerService.updateConfig(rawConfig as Partial<VoiceConfigDTO>);
+    const validatedPatch = validateVoiceConfigPatch(rawConfig);
+    return voiceManagerService.updateConfig(validatedPatch);
   });
 
   ipcMain.handle(

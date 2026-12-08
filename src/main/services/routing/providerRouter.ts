@@ -1,5 +1,10 @@
 import type { AIProviderId, ProviderConfig } from '../../../shared/types';
 import type { ConversationTurn, IAIProvider, ProviderExecutionResult } from '../providers/types';
+import type {
+  ProviderToolDefinition,
+  ToolCompletionResult,
+  ToolTurnMessage,
+} from '../agents/toolSchema';
 import { validateLocalBackendConfig } from '../localBackend/validation';
 
 export interface AIResponse {
@@ -635,6 +640,138 @@ export class ProviderRouter {
         provider: primaryId,
         statusCode: primaryResult.statusCode,
       },
+    };
+  }
+
+  public async routeWithTools(
+    messages: ToolTurnMessage[],
+    tools: ProviderToolDefinition[],
+    options?: {
+      explicitProvider?: AIProviderId;
+      allowFallback?: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    }
+  ): Promise<
+    ToolCompletionResult & {
+      provider: AIProviderId | 'offline_heuristic';
+      providerName: string;
+      modelUsed: string;
+      failoverOccurred: boolean;
+      attemptedProviders: AIProviderId[];
+    }
+  > {
+    const config = this.deps.getConfig();
+    const primaryId: AIProviderId = options?.explicitProvider ?? config.primaryProvider ?? 'gemini';
+    const allowFallback =
+      options?.explicitProvider !== undefined
+        ? Boolean(options.allowFallback)
+        : config.autoFailover;
+    const backupId: AIProviderId | 'none' = options?.explicitProvider
+      ? options.allowFallback
+        ? config.backupProvider
+        : 'none'
+      : config.backupProvider;
+
+    const attemptedProviders: AIProviderId[] = [];
+    const primaryProvider = this.getProvider(primaryId);
+    const primaryModel = this.getModelForProvider(primaryId, config);
+    const primaryReadiness = this.getProviderCredentialOrReadiness(primaryId, config);
+
+    const runOne = async (id: AIProviderId, cred: string, model: string): Promise<ToolCompletionResult> => {
+      const prov = this.getProvider(id);
+      if (!prov.generateWithTools) {
+        return {
+          success: false,
+          content: `Provider '${prov.displayName}' does not support structured tool calling.`,
+          toolCalls: [],
+        };
+      }
+      return await prov.generateWithTools(cred, model, messages, tools, {
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs,
+      });
+    };
+
+    if (primaryReadiness.ready) {
+      attemptedProviders.push(primaryId);
+      const res = await runOne(primaryId, primaryReadiness.credential, primaryModel);
+      if (res.success || options?.signal?.aborted) {
+        return {
+          ...res,
+          provider: primaryId,
+          providerName: primaryProvider.displayName,
+          modelUsed: primaryModel,
+          failoverOccurred: false,
+          attemptedProviders,
+        };
+      }
+
+      const fb = this.canFallbackToBackup(primaryId, backupId, config, allowFallback);
+      const canTrigger =
+        fb.allowed &&
+        backupId !== 'none' &&
+        (primaryId === 'local'
+          ? !res.isAuthError
+          : Boolean(res.isQuotaError || res.isTemporaryServerError || res.statusCode === 429 || res.statusCode === 500 || res.statusCode === 503));
+
+      if (canTrigger) {
+        const backupReadiness = this.getProviderCredentialOrReadiness(backupId, config);
+        if (backupReadiness.ready) {
+          const backupProvider = this.getProvider(backupId);
+          const backupModel = this.getModelForProvider(backupId, config);
+          attemptedProviders.push(backupId);
+          const fbRes = await runOne(backupId, backupReadiness.credential, backupModel);
+          return {
+            ...fbRes,
+            provider: backupId,
+            providerName: backupProvider.displayName,
+            modelUsed: backupModel,
+            failoverOccurred: true,
+            attemptedProviders,
+          };
+        }
+      }
+
+      return {
+        ...res,
+        provider: primaryId,
+        providerName: primaryProvider.displayName,
+        modelUsed: primaryModel,
+        failoverOccurred: false,
+        attemptedProviders,
+      };
+    }
+
+    // Primary not ready -> try explicit fallback if permitted
+    const fb = this.canFallbackToBackup(primaryId, backupId, config, allowFallback);
+    if (fb.allowed && backupId !== 'none') {
+      const backupReadiness = this.getProviderCredentialOrReadiness(backupId, config);
+      if (backupReadiness.ready) {
+        const backupProvider = this.getProvider(backupId);
+        const backupModel = this.getModelForProvider(backupId, config);
+        attemptedProviders.push(primaryId, backupId);
+        const fbRes = await runOne(backupId, backupReadiness.credential, backupModel);
+        return {
+          ...fbRes,
+          provider: backupId,
+          providerName: backupProvider.displayName,
+          modelUsed: backupModel,
+          failoverOccurred: true,
+          attemptedProviders,
+        };
+      }
+    }
+
+    return {
+      success: false,
+      content: `Sir, ${primaryProvider.displayName} is unavailable (${primaryReadiness.reason}).`,
+      toolCalls: [],
+      provider: primaryId === 'local' ? 'local' : 'offline_heuristic',
+      providerName: primaryId === 'local' ? primaryProvider.displayName : 'Auxiliary Heuristics',
+      modelUsed: primaryId === 'local' ? primaryModel : 'none',
+      failoverOccurred: false,
+      attemptedProviders: [primaryId],
     };
   }
 }

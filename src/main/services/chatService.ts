@@ -4,6 +4,8 @@ import * as path from 'path';
 import { systemService } from './systemService';
 import { aiProviderManager } from './aiProviderManager';
 import { JsonMemoryStore, SqliteMemoryStore, type IMemoryStore } from './memory';
+import { AgentOrchestrator, type ToolTurnMessage } from './agents';
+import type { DesktopAutomationService } from './automation/desktopAutomationService';
 import type { ConversationTurn } from './providers/types';
 import type {
   ChatMessage,
@@ -20,7 +22,12 @@ class ChatService {
   private memoryStore: IMemoryStore | null = null;
   private sqliteStore: SqliteMemoryStore | null = null;
   private memoryInitError: string | undefined;
+  private automationService: DesktopAutomationService | null = null;
   private readonly activeStreams = new Map<string, AbortController>();
+
+  public setAutomationService(service: DesktopAutomationService): void {
+    this.automationService = service;
+  }
 
   public getMemoryStore(): IMemoryStore {
     if (!this.memoryStore) {
@@ -396,10 +403,146 @@ class ChatService {
     }
     this.savedMessages.push(userMsg);
 
-    // Run async stream lifecycle without blocking the IPC invoke return
+    // Run async orchestration + streaming lifecycle without blocking IPC invoke
     const retrievedContext = this.buildRetrievedContextBlock(cleanText);
     void (async () => {
       try {
+        if (this.automationService) {
+          emitEvent({
+            requestId: cleanId,
+            type: 'start',
+            state: 'CONNECTING',
+            provider: 'Orchestrator',
+            modelUsed: 'tool-capable',
+          });
+
+          const turnMessages: ToolTurnMessage[] = [
+            { role: 'system', content: aiProviderManager.buildSystemInstruction(retrievedContext) },
+          ];
+          for (const h of this.history.slice(-10)) {
+            turnMessages.push({
+              role: h.role === 'model' ? 'assistant' : 'user',
+              content: h.text,
+            });
+          }
+          turnMessages.push({ role: 'user', content: cleanText });
+
+          const orchestrator = new AgentOrchestrator({
+            callModel: (msgs, tools, opts) => aiProviderManager.generateWithTools(msgs, tools, opts),
+            tools: this.automationService.getProviderToolDefinitions(),
+            executeTool: (name, args, meta) =>
+              this.automationService!.executeAction(name, args, { reason: meta.reason }),
+            recordTrace: (entry) => {
+              if (this.sqliteStore) {
+                this.sqliteStore.recordTrace(entry);
+              }
+            },
+            maxRounds: 4,
+            timeoutMs: 45000,
+          });
+
+          const orchResult = await orchestrator.run(turnMessages, {
+            signal: controller.signal,
+            onProgress: (ev) => {
+              emitEvent({
+                requestId: cleanId,
+                type: 'stage',
+                state: 'CONNECTING',
+                stage: ev.stage,
+                toolName: ev.toolName,
+                stageDetail: ev.detail,
+                provider: ev.providerName,
+                modelUsed: ev.modelUsed,
+              });
+            },
+          });
+
+          if (orchResult.cancelled) {
+            this.persistToDisk();
+            emitEvent({
+              requestId: cleanId,
+              type: 'cancelled',
+              state: 'CANCELLED',
+              stage: 'cancelled',
+              provider: orchResult.providerName,
+              modelUsed: orchResult.modelUsed,
+            });
+            return;
+          }
+
+          // If local model rejected structured tools before any tool ran, fall back cleanly to plain streaming
+          const unsupportedLocalTools =
+            !orchResult.success &&
+            orchResult.toolSteps.length === 0 &&
+            orchResult.content.includes('rejected structured tool calling');
+
+          if (!unsupportedLocalTools) {
+            if (orchResult.success) {
+              this.history.push({ role: 'user', text: cleanText });
+              this.history.push({ role: 'model', text: orchResult.content });
+              if (this.history.length > 16) {
+                this.history = this.history.slice(-16);
+              }
+            }
+
+            const replyMsg: ChatMessage = {
+              id: `jarvis-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+              sender: 'jarvis',
+              content: orchResult.content,
+              timestamp: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+              type: orchResult.success ? 'text' : 'warning',
+              metadata: {
+                confidenceScore: orchResult.success ? 0.994 : 0.75,
+                executionTimeMs: orchResult.latencyMs,
+                affectedSubsystems: [
+                  ...orchResult.subsystems,
+                  ...orchResult.toolSteps.map((s) => `TOOL:${s.toolName.toUpperCase()}`),
+                ],
+                provider: orchResult.providerName,
+                modelUsed: orchResult.modelUsed,
+                failoverOccurred: orchResult.failoverOccurred,
+              },
+            };
+
+            this.savedMessages.push(replyMsg);
+            this.persistToDisk();
+            try {
+              this.getMemoryStore().conversation.appendMessages([userMsg, replyMsg]);
+            } catch {
+              // non-fatal mirror
+            }
+
+            if (orchResult.success) {
+              emitEvent({
+                requestId: cleanId,
+                type: 'complete',
+                state: 'COMPLETED',
+                stage: 'completed',
+                message: replyMsg,
+                provider: orchResult.providerName,
+                modelUsed: orchResult.modelUsed,
+                failoverOccurred: orchResult.failoverOccurred,
+              });
+            } else {
+              emitEvent({
+                requestId: cleanId,
+                type: 'error',
+                state: 'FAILED',
+                stage: 'failed',
+                message: replyMsg,
+                provider: orchResult.providerName,
+                modelUsed: orchResult.modelUsed,
+                error: {
+                  code: 'ORCHESTRATION_FAILED',
+                  message: orchResult.content,
+                  provider: orchResult.providerName,
+                },
+              });
+            }
+            return;
+          }
+        }
+
         const result = await aiProviderManager.streamResponse(this.history, cleanText, {
           signal: controller.signal,
           retrievedContext,

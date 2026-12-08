@@ -48,10 +48,24 @@ export type StreamLifecycleState =
   | 'CANCELLED'
   | 'FAILED';
 
+export type OrchestratorStageDTO =
+  | 'thinking'
+  | 'selecting_tool'
+  | 'waiting_for_approval'
+  | 'executing_tool'
+  | 'receiving_tool_result'
+  | 'generating_final_response'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
 export interface ChatStreamEvent {
   requestId: string;
-  type: 'start' | 'delta' | 'complete' | 'cancelled' | 'error';
+  type: 'start' | 'stage' | 'delta' | 'complete' | 'cancelled' | 'error';
   state: StreamLifecycleState;
+  stage?: OrchestratorStageDTO;
+  toolName?: string;
+  stageDetail?: string;
   delta?: string;
   message?: ChatMessage;
   provider?: string;

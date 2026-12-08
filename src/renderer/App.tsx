@@ -5,6 +5,7 @@ import type {
   CoreVisualState,
   DiagnosticResult,
   StreamLifecycleState,
+  OrchestratorStageDTO,
   ActionApprovalPromptDTO,
   VoiceConfigDTO,
 } from '@shared/types';
@@ -49,6 +50,8 @@ export const App: React.FC = () => {
   });
   const [streamState, setStreamState] = useState<StreamLifecycleState>('IDLE');
   const [activeStreamProvider, setActiveStreamProvider] = useState<string | undefined>(undefined);
+  const [orchestratorStage, setOrchestratorStage] = useState<OrchestratorStageDTO | undefined>(undefined);
+  const [stageDetail, setStageDetail] = useState<string | undefined>(undefined);
   const activeStreamRef = useRef<{ requestId: string; messageId: string; speakReply?: boolean } | null>(null);
   const pttSessionRef = useRef<PushToTalkSession | null>(null);
   const deltaBufferRef = useRef<string>('');
@@ -155,6 +158,13 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (ev.type === 'stage') {
+        setOrchestratorStage(ev.stage);
+        setStageDetail(ev.stageDetail);
+        if (ev.provider) setActiveStreamProvider(ev.provider);
+        return;
+      }
+
       if (ev.type === 'delta' && ev.delta) {
         setStreamState('STREAMING');
         deltaBufferRef.current += ev.delta;
@@ -191,6 +201,8 @@ export const App: React.FC = () => {
         activeStreamRef.current = null;
         setStreamState(ev.state);
         setActiveStreamProvider(undefined);
+        setOrchestratorStage(undefined);
+        setStageDetail(undefined);
         if (ev.type === 'complete') {
           soundFx.playMessageChime();
           const replyText = finalMsg?.content || '';
@@ -233,7 +245,7 @@ export const App: React.FC = () => {
 
   // Handle User Message Dispatch (Streaming-first with request/response fallback)
   const handleSendMessage = useCallback(async (text: string, opts?: { speakReply?: boolean }) => {
-    if (!text.trim()) return;
+    if (!text.trim() || activeStreamRef.current) return;
 
     const nowTime = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const userMsg: ChatMessage = {
@@ -509,6 +521,8 @@ export const App: React.FC = () => {
                   coreState={coreState}
                   streamState={streamState}
                   activeStreamProvider={activeStreamProvider}
+                  orchestratorStage={orchestratorStage}
+                  stageDetail={stageDetail}
                   onCoreClick={handleToggleVoice}
                   onSelectAction={handleSendMessage}
                   onCancelStream={handleCancelStream}

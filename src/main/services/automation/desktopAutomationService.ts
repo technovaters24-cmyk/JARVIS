@@ -6,6 +6,7 @@ import {
   AllowlistToolRegistry,
   FORBIDDEN_TOOL_NAMES,
   classifyToolRiskDeterministically,
+  type ProviderToolDefinition,
   type ToolExecutionResult,
   type ToolRiskTier,
 } from '../agents';
@@ -75,8 +76,89 @@ export interface DesktopAutomationDeps {
   }) => void;
 }
 
-const APPROVED_APPS: ReadonlySet<string> = new Set(['notepad', 'calc']);
+const APPROVED_APPS: ReadonlySet<string> = new Set(['notepad', 'calc', 'mspaint']);
 const APPROVAL_TTL_MS = 120_000;
+
+const PROVIDER_TOOL_SCHEMAS: ReadonlyArray<ProviderToolDefinition> = [
+  {
+    name: 'telemetry.snapshot',
+    description: 'Read real-time host CPU utilization, RAM usage, uptime, and system telemetry.',
+    parameters: { type: 'object', properties: {}, required: [], additionalProperties: false },
+  },
+  {
+    name: 'diagnostics.run',
+    description: 'Run subsystem diagnostics across neural providers, memory DB, voice, and automation.',
+    parameters: { type: 'object', properties: {}, required: [], additionalProperties: false },
+  },
+  {
+    name: 'app.info',
+    description: 'Get J.A.R.V.I.S. Desktop version and Electron runtime info.',
+    parameters: { type: 'object', properties: {}, required: [], additionalProperties: false },
+  },
+  {
+    name: 'system.disk_space',
+    description: 'Check available and total disk space on the Windows system drive.',
+    parameters: { type: 'object', properties: {}, required: [], additionalProperties: false },
+  },
+  {
+    name: 'memory.search_safe',
+    description: 'Search approved non-quarantined long-term user memories and notes.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search keywords to look up in user memory.' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'app.list',
+    description: 'List explicitly allowlisted Windows applications that J.A.R.V.I.S. is permitted to launch.',
+    parameters: { type: 'object', properties: {}, required: [], additionalProperties: false },
+  },
+  {
+    name: 'app.launch',
+    description: 'Launch an allowlisted Windows utility application (notepad, calc, mspaint).',
+    parameters: {
+      type: 'object',
+      properties: {
+        app: {
+          type: 'string',
+          description: 'Allowlisted application identifier.',
+          enum: ['notepad', 'calc', 'mspaint'],
+        },
+      },
+      required: ['app'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'open.url',
+    description: 'Open a validated http or https URL in the default web browser.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Valid http:// or https:// URL to open.' },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fs.write_workspace_note',
+    description: 'Write a .md or .txt note inside the userData notes directory (requires user approval).',
+    parameters: {
+      type: 'object',
+      properties: {
+        fileName: { type: 'string', description: 'Filename ending in .md or .txt (no path separators).' },
+        content: { type: 'string', description: 'Note text content.' },
+      },
+      required: ['fileName', 'content'],
+      additionalProperties: false,
+    },
+  },
+];
 
 export function canonicalParamsHash(actionName: string, args: Record<string, unknown>): string {
   const sortedKeys = Object.keys(args || {}).sort();
@@ -104,6 +186,7 @@ export class DesktopAutomationService {
   private readonly policyGate: ActionPolicyGate;
   private readonly deps: DesktopAutomationDeps;
   private readonly pendingApprovals = new Map<string, PendingApprovalItem>();
+  private readonly consumedApprovals = new Set<string>();
   private readonly auditLogs: ActionAuditLogEntry[] = [];
   private permissionMode: AutomationPermissionMode = 'TRUSTED';
   private approvalListener?: (prompt: ActionApprovalPromptDTO) => void;
@@ -112,6 +195,10 @@ export class DesktopAutomationService {
     this.deps = deps;
     this.registerBuiltInTools();
     this.policyGate = new ActionPolicyGate(this.registry);
+  }
+
+  public getProviderToolDefinitions(): ProviderToolDefinition[] {
+    return PROVIDER_TOOL_SCHEMAS.map((t) => ({ ...t }));
   }
 
   private registerBuiltInTools(): void {
@@ -140,6 +227,26 @@ export class DesktopAutomationService {
     });
 
     this.registry.register({
+      name: 'system.disk_space',
+      description: 'Check Windows system drive disk space',
+      riskTier: 'allowlisted_safe',
+      readOnly: true,
+      execute: async () => {
+        const drive = process.env.SystemDrive ? `${process.env.SystemDrive}\\` : 'C:\\';
+        const stats = fs.statfsSync(drive);
+        const totalBytes = stats.bsize * stats.blocks;
+        const freeBytes = stats.bsize * stats.bavail;
+        const toGB = (b: number) => Number((b / (1024 * 1024 * 1024)).toFixed(1));
+        return {
+          drive,
+          totalGB: toGB(totalBytes),
+          freeGB: toGB(freeBytes),
+          usedPercent: totalBytes > 0 ? Math.round(((totalBytes - freeBytes) / totalBytes) * 100) : 0,
+        };
+      },
+    });
+
+    this.registry.register({
       name: 'memory.search_safe',
       description: 'Search approved non-quarantined memory facts',
       riskTier: 'allowlisted_safe',
@@ -152,39 +259,67 @@ export class DesktopAutomationService {
     });
 
     this.registry.register({
+      name: 'app.list',
+      description: 'List allowlisted launchable Windows applications',
+      riskTier: 'allowlisted_safe',
+      readOnly: true,
+      execute: async () => ({ approvedApps: Array.from(APPROVED_APPS) }),
+    });
+
+    const openUrlImpl = async (args: Record<string, unknown>) => {
+      const rawUrl = typeof args.url === 'string' ? args.url.trim() : '';
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        throw new Error('Invalid URL rejected.');
+      }
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error(`Protocol '${parsed.protocol}' rejected. Only http/https allowed.`);
+      }
+      await this.deps.openExternalUrl(parsed.toString());
+      return { opened: parsed.toString() };
+    };
+
+    this.registry.register({
+      name: 'open.url',
+      description: 'Open validated http/https URL in default browser',
+      riskTier: 'allowlisted_safe',
+      readOnly: false,
+      execute: openUrlImpl,
+    });
+
+    this.registry.register({
       name: 'browser.open_url',
       description: 'Open validated http/https URL in default browser',
       riskTier: 'allowlisted_safe',
       readOnly: false,
-      execute: async (args) => {
-        const rawUrl = typeof args.url === 'string' ? args.url.trim() : '';
-        let parsed: URL;
-        try {
-          parsed = new URL(rawUrl);
-        } catch {
-          throw new Error('Invalid URL rejected.');
-        }
-        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-          throw new Error(`Protocol '${parsed.protocol}' rejected. Only http/https allowed.`);
-        }
-        await this.deps.openExternalUrl(parsed.toString());
-        return { opened: parsed.toString() };
-      },
+      execute: openUrlImpl,
+    });
+
+    const launchAppImpl = async (args: Record<string, unknown>) => {
+      const appName = typeof args.app === 'string' ? args.app.trim().toLowerCase() : '';
+      if (!APPROVED_APPS.has(appName)) {
+        throw new Error(`Application '${appName}' is not in the approved utility allowlist.`);
+      }
+      const detail = await this.deps.openApprovedApp(appName);
+      return { launched: appName, detail };
+    };
+
+    this.registry.register({
+      name: 'app.launch',
+      description: 'Open an explicitly approved Windows utility (notepad, calc, mspaint)',
+      riskTier: 'allowlisted_safe',
+      readOnly: false,
+      execute: launchAppImpl,
     });
 
     this.registry.register({
       name: 'app.open_approved',
-      description: 'Open an explicitly approved Windows utility (notepad, calc)',
+      description: 'Open an explicitly approved Windows utility (notepad, calc, mspaint)',
       riskTier: 'allowlisted_safe',
       readOnly: false,
-      execute: async (args) => {
-        const appName = typeof args.app === 'string' ? args.app.trim().toLowerCase() : '';
-        if (!APPROVED_APPS.has(appName)) {
-          throw new Error(`Application '${appName}' is not in the approved utility allowlist.`);
-        }
-        const detail = await this.deps.openApprovedApp(appName);
-        return { launched: appName, detail };
-      },
+      execute: launchAppImpl,
     });
 
     this.registry.register({
@@ -289,13 +424,17 @@ export class DesktopAutomationService {
   public verifyApprovalToken(
     pending: PendingApprovalItem,
     actionName: string,
-    args: Record<string, unknown>
-  ): { valid: boolean; reason?: string; code?: 'expired' | 'param_mismatch' | 'rejected' } {
+    args: Record<string, unknown>,
+    consume = false
+  ): { valid: boolean; reason?: string; code?: 'expired' | 'param_mismatch' | 'rejected' | 'replay' } {
+    if (this.consumedApprovals.has(pending.approvalId) || pending.status === 'consumed') {
+      return { valid: false, reason: 'Approval token already consumed (single-use).', code: 'replay' };
+    }
     if (Date.now() > pending.expiresAtMs || pending.status === 'expired') {
       return { valid: false, reason: 'Approval expired.', code: 'expired' };
     }
     if (pending.status !== 'approved') {
-      return { valid: false, reason: 'Approval not granted or already consumed.', code: 'rejected' };
+      return { valid: false, reason: 'Approval not granted.', code: 'rejected' };
     }
     const currentHash = canonicalParamsHash(actionName, args);
     if (currentHash !== pending.paramsHash) {
@@ -304,6 +443,10 @@ export class DesktopAutomationService {
         reason: 'Action parameters changed after approval; previous approval invalidated.',
         code: 'param_mismatch',
       };
+    }
+    if (consume) {
+      pending.status = 'consumed';
+      this.consumedApprovals.add(pending.approvalId);
     }
     return { valid: true };
   }

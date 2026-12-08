@@ -16,6 +16,10 @@ import {
   type StreamAIResponse,
   type StreamRouteOptions,
 } from './routing/providerRouter';
+import type {
+  ProviderToolDefinition,
+  ToolTurnMessage,
+} from './agents/toolSchema';
 import type { IAIProvider, ConversationTurn } from './providers/types';
 import type {
   AIProviderId,
@@ -133,6 +137,24 @@ Key directives:
     options: StreamRouteOptions
   ): Promise<StreamAIResponse> {
     return await this.router.routeAndStream(history, userMessage, options);
+  }
+
+  public async generateWithTools(
+    messages: ToolTurnMessage[],
+    tools: ProviderToolDefinition[],
+    options?: {
+      explicitProvider?: AIProviderId;
+      allowFallback?: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    }
+  ) {
+    return await this.router.routeWithTools(messages, tools, options);
+  }
+
+  public buildSystemInstruction(retrievedContext?: string): string {
+    const base = this.getSystemInstruction();
+    return retrievedContext ? `${base}\n\n${retrievedContext}` : base;
   }
 
   public async testProvider(providerId: AIProviderId): Promise<TestProviderResult> {

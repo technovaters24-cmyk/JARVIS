@@ -1,6 +1,19 @@
 import type { IpcMainInvokeEvent, BrowserWindow } from 'electron';
-import type { AIProviderId, LocalBackendConfig, ProviderConfig } from '../../shared/types';
+import type { AIProviderId, LocalBackendConfig, ProviderConfig, VoiceConfigDTO } from '../../shared/types';
 import { validateLocalBackendConfig } from '../services/localBackend/validation';
+
+const VALID_VOICE_MODES: ReadonlySet<string> = new Set(['CINEMATIC', 'NATURAL']);
+const VALID_ACTIVATION_METHODS: ReadonlySet<string> = new Set(['push_to_talk', 'wake_word']);
+const VALID_STT_PROVIDERS: ReadonlySet<string> = new Set(['groq_whisper', 'local_sidecar', 'none']);
+const ALLOWED_VOICE_KEYS: ReadonlySet<string> = new Set([
+  'mode',
+  'activationMethod',
+  'sttProvider',
+  'speechSpeed',
+  'volume',
+  'muted',
+  'autoSpeak',
+]);
 
 export const MAX_CHAT_INPUT_CHARS = 32768;
 const VALID_PROVIDERS: ReadonlySet<string> = new Set(['gemini', 'groq', 'local']);
@@ -119,6 +132,85 @@ export function validateProviderConfigPatch(
       throw new Error(`Invalid local backend configuration: ${check.errors.join(' ')}`);
     }
     patch.local = merged;
+  }
+
+  return patch;
+}
+
+export function validateVoiceConfigPatch(raw: unknown): Partial<VoiceConfigDTO> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid voice configuration payload: expected object.');
+  }
+
+  const input = raw as Record<string, unknown>;
+  for (const key of Object.keys(input)) {
+    if (!ALLOWED_VOICE_KEYS.has(key)) {
+      throw new Error(`Unsupported voice configuration property '${key}'.`);
+    }
+  }
+
+  const patch: Partial<VoiceConfigDTO> = {};
+
+  if (input.mode !== undefined) {
+    if (typeof input.mode !== 'string' || !VALID_VOICE_MODES.has(input.mode)) {
+      throw new Error(`Invalid voice mode '${String(input.mode)}'.`);
+    }
+    patch.mode = input.mode as VoiceConfigDTO['mode'];
+  }
+
+  if (input.activationMethod !== undefined) {
+    if (
+      typeof input.activationMethod !== 'string' ||
+      !VALID_ACTIVATION_METHODS.has(input.activationMethod)
+    ) {
+      throw new Error(`Invalid activationMethod '${String(input.activationMethod)}'.`);
+    }
+    patch.activationMethod = input.activationMethod as VoiceConfigDTO['activationMethod'];
+  }
+
+  if (input.sttProvider !== undefined) {
+    if (typeof input.sttProvider !== 'string' || !VALID_STT_PROVIDERS.has(input.sttProvider)) {
+      throw new Error(`Invalid sttProvider '${String(input.sttProvider)}'.`);
+    }
+    patch.sttProvider = input.sttProvider as VoiceConfigDTO['sttProvider'];
+  }
+
+  if (input.speechSpeed !== undefined) {
+    if (
+      typeof input.speechSpeed !== 'number' ||
+      !Number.isFinite(input.speechSpeed) ||
+      input.speechSpeed < 0.75 ||
+      input.speechSpeed > 1.5
+    ) {
+      throw new Error('Invalid speechSpeed: expected finite number between 0.75 and 1.5.');
+    }
+    patch.speechSpeed = input.speechSpeed;
+  }
+
+  if (input.volume !== undefined) {
+    if (
+      typeof input.volume !== 'number' ||
+      !Number.isFinite(input.volume) ||
+      input.volume < 0 ||
+      input.volume > 1
+    ) {
+      throw new Error('Invalid volume: expected finite number between 0.0 and 1.0.');
+    }
+    patch.volume = input.volume;
+  }
+
+  if (input.muted !== undefined) {
+    if (typeof input.muted !== 'boolean') {
+      throw new Error('Invalid muted flag: expected boolean.');
+    }
+    patch.muted = input.muted;
+  }
+
+  if (input.autoSpeak !== undefined) {
+    if (typeof input.autoSpeak !== 'boolean') {
+      throw new Error('Invalid autoSpeak flag: expected boolean.');
+    }
+    patch.autoSpeak = input.autoSpeak;
   }
 
   return patch;

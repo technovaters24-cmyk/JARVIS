@@ -1,4 +1,18 @@
-import type { IAIProvider, ConversationTurn, ProviderExecutionResult, StreamCallbacks } from './types';
+import {
+  decodeWireToolName,
+  encodeWireToolName,
+  type IAIProvider,
+  type ConversationTurn,
+  type ProviderExecutionResult,
+  type StreamCallbacks,
+  type ToolCompletionOptions,
+} from './types';
+import type {
+  NormalizedToolCall,
+  ProviderToolDefinition,
+  ToolCompletionResult,
+  ToolTurnMessage,
+} from '../agents/toolSchema';
 import { consumeSseStream } from './sseStream';
 import type { TestProviderResult } from '../../../shared/types';
 
@@ -170,6 +184,145 @@ export class GeminiProvider implements IAIProvider {
     } finally {
       clearTimeout(timeout);
       callbacks.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  public async generateWithTools(
+    apiKey: string,
+    model: string,
+    messages: ToolTurnMessage[],
+    tools: ProviderToolDefinition[],
+    options?: ToolCompletionOptions
+  ): Promise<ToolCompletionResult> {
+    const targetModel = model?.trim() || this.defaultModel;
+    const systemParts: Array<{ text: string }> = [];
+    const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
+
+    for (const msg of messages) {
+      if (msg.role === 'system') {
+        systemParts.push({ text: msg.content });
+      } else if (msg.role === 'user') {
+        contents.push({ role: 'user', parts: [{ text: msg.content }] });
+      } else if (msg.role === 'assistant') {
+        const parts: Array<Record<string, unknown>> = [];
+        if (msg.content) parts.push({ text: msg.content });
+        for (const tc of msg.toolCalls ?? []) {
+          parts.push({
+            functionCall: {
+              name: encodeWireToolName(tc.name),
+              args: tc.arguments,
+            },
+          });
+        }
+        if (parts.length > 0) contents.push({ role: 'model', parts });
+      } else if (msg.role === 'tool') {
+        let parsedResp: unknown = msg.content;
+        try {
+          parsedResp = JSON.parse(msg.content);
+        } catch {
+          parsedResp = { output: msg.content };
+        }
+        contents.push({
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: encodeWireToolName(msg.toolName),
+                response: { result: parsedResp },
+              },
+            },
+          ],
+        });
+      }
+    }
+
+    const requestBody: Record<string, unknown> = {
+      ...(systemParts.length > 0 ? { systemInstruction: { parts: systemParts } } : {}),
+      contents,
+      generationConfig: { temperature: 0.4, maxOutputTokens: 1024 },
+    };
+
+    if (tools.length > 0) {
+      requestBody.tools = [
+        {
+          functionDeclarations: tools.map((t) => ({
+            name: encodeWireToolName(t.name),
+            description: t.description,
+            parameters: t.parameters,
+          })),
+        },
+      ];
+      requestBody.toolConfig = { functionCallingConfig: { mode: 'AUTO' } };
+    }
+
+    const controller = new AbortController();
+    const timeoutMs = options?.timeoutMs ?? 20000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort();
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${apiKey}`;
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        const apiErrorMsg = (errorData as any)?.error?.message || '';
+        const err = this.classifyHttpError(response.status, apiErrorMsg);
+        return { ...err, toolCalls: [] };
+      }
+
+      const data = (await response.json()) as any;
+      const parts = (data?.candidates?.[0]?.content?.parts || []) as Array<Record<string, any>>;
+      const textChunks: string[] = [];
+      const toolCalls: NormalizedToolCall[] = [];
+
+      for (const part of parts) {
+        if (typeof part.text === 'string' && part.text.trim()) {
+          textChunks.push(part.text.trim());
+        }
+        if (part.functionCall && typeof part.functionCall.name === 'string') {
+          const args =
+            part.functionCall.args && typeof part.functionCall.args === 'object' && !Array.isArray(part.functionCall.args)
+              ? (part.functionCall.args as Record<string, unknown>)
+              : {};
+          toolCalls.push({
+            id: `gem-tc-${Date.now()}-${toolCalls.length}`,
+            name: decodeWireToolName(part.functionCall.name),
+            arguments: args,
+          });
+        }
+      }
+
+      return {
+        success: true,
+        statusCode: 200,
+        content: textChunks.join('\n').trim(),
+        toolCalls,
+        subsystems: ['GEMINI_NEURAL_UPLINK', toolCalls.length > 0 ? 'TOOL_CALLING_ACTIVE' : 'COGNITIVE_CORE'],
+      };
+    } catch (err: any) {
+      const isTimeout = err?.name === 'AbortError';
+      return {
+        success: false,
+        content: options?.signal?.aborted
+          ? 'Tool orchestration cancelled by operator.'
+          : isTimeout
+          ? `Google Gemini tool call request timed out (${timeoutMs}ms).`
+          : `Google Gemini network connection unreachable: ${err?.message || 'Network anomaly'}.`,
+        toolCalls: [],
+        isTemporaryServerError: isTimeout && !options?.signal?.aborted,
+        rawError: err?.message,
+        subsystems: [options?.signal?.aborted ? 'ORCHESTRATION_CANCELLED' : 'NET_ANOMALY'],
+      };
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onAbort);
     }
   }
 

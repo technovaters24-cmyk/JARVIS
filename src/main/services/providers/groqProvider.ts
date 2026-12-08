@@ -1,4 +1,18 @@
-import type { IAIProvider, ConversationTurn, ProviderExecutionResult, StreamCallbacks } from './types';
+import {
+  decodeWireToolName,
+  encodeWireToolName,
+  type IAIProvider,
+  type ConversationTurn,
+  type ProviderExecutionResult,
+  type StreamCallbacks,
+  type ToolCompletionOptions,
+} from './types';
+import type {
+  NormalizedToolCall,
+  ProviderToolDefinition,
+  ToolCompletionResult,
+  ToolTurnMessage,
+} from '../agents/toolSchema';
 import { consumeSseStream } from './sseStream';
 import type { TestProviderResult } from '../../../shared/types';
 
@@ -170,6 +184,153 @@ export class GroqProvider implements IAIProvider {
     } finally {
       clearTimeout(timeout);
       callbacks.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  public async generateWithTools(
+    apiKey: string,
+    model: string,
+    messages: ToolTurnMessage[],
+    tools: ProviderToolDefinition[],
+    options?: ToolCompletionOptions
+  ): Promise<ToolCompletionResult> {
+    const targetModel = model?.trim() || this.defaultModel;
+    const wireMessages = messages.map((m) => {
+      if (m.role === 'assistant') {
+        return {
+          role: 'assistant',
+          content: m.content || null,
+          ...(m.toolCalls && m.toolCalls.length > 0
+            ? {
+                tool_calls: m.toolCalls.map((tc) => ({
+                  id: tc.id,
+                  type: 'function',
+                  function: {
+                    name: encodeWireToolName(tc.name),
+                    arguments: JSON.stringify(tc.arguments),
+                  },
+                })),
+              }
+            : {}),
+        };
+      }
+      if (m.role === 'tool') {
+        return {
+          role: 'tool',
+          tool_call_id: m.toolCallId,
+          name: encodeWireToolName(m.toolName),
+          content: m.content,
+        };
+      }
+      return { role: m.role, content: m.content };
+    });
+
+    const requestBody: Record<string, unknown> = {
+      model: targetModel,
+      messages: wireMessages,
+      temperature: 0.4,
+      max_tokens: 1024,
+    };
+
+    if (tools.length > 0) {
+      requestBody.tools = tools.map((t) => ({
+        type: 'function',
+        function: {
+          name: encodeWireToolName(t.name),
+          description: t.description,
+          parameters: t.parameters,
+        },
+      }));
+      requestBody.tool_choice = 'auto';
+    }
+
+    const controller = new AbortController();
+    const timeoutMs = options?.timeoutMs ?? 20000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort();
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        const apiErrorMsg = (errorData as any)?.error?.message || '';
+        const err = this.classifyHttpError(response.status, apiErrorMsg);
+        return { ...err, toolCalls: [] };
+      }
+
+      const data = (await response.json()) as any;
+      const msg = data?.choices?.[0]?.message || {};
+      const content = typeof msg.content === 'string' ? msg.content.trim() : '';
+      const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      const toolCalls: NormalizedToolCall[] = [];
+
+      for (let i = 0; i < rawToolCalls.length; i++) {
+        const tc = rawToolCalls[i];
+        const fnName = tc?.function?.name;
+        if (typeof fnName !== 'string' || !fnName.trim()) continue;
+        let parsedArgs: Record<string, unknown> = {};
+        if (typeof tc?.function?.arguments === 'string' && tc.function.arguments.trim()) {
+          try {
+            const parsed = JSON.parse(tc.function.arguments);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              return {
+                success: false,
+                content: `Malformed tool arguments returned by Groq for '${fnName}'.`,
+                toolCalls: [],
+                subsystems: ['GROQ_MALFORMED_TOOL_ARGS'],
+              };
+            }
+            parsedArgs = parsed as Record<string, unknown>;
+          } catch {
+            return {
+              success: false,
+              content: `Invalid JSON tool arguments returned by Groq for '${fnName}'.`,
+              toolCalls: [],
+              subsystems: ['GROQ_MALFORMED_TOOL_ARGS'],
+            };
+          }
+        }
+        toolCalls.push({
+          id: typeof tc.id === 'string' && tc.id ? tc.id : `groq-tc-${Date.now()}-${i}`,
+          name: decodeWireToolName(fnName),
+          arguments: parsedArgs,
+        });
+      }
+
+      return {
+        success: true,
+        statusCode: 200,
+        content,
+        toolCalls,
+        subsystems: ['GROQ_LPU_UPLINK', toolCalls.length > 0 ? 'TOOL_CALLING_ACTIVE' : 'COGNITIVE_CORE'],
+      };
+    } catch (err: any) {
+      const isTimeout = err?.name === 'AbortError';
+      return {
+        success: false,
+        content: options?.signal?.aborted
+          ? 'Tool orchestration cancelled by operator.'
+          : isTimeout
+          ? `Groq Cloud tool call request timed out (${timeoutMs}ms).`
+          : `Groq Cloud network connection unreachable: ${err?.message || 'Network anomaly'}.`,
+        toolCalls: [],
+        isTemporaryServerError: isTimeout && !options?.signal?.aborted,
+        rawError: err?.message,
+        subsystems: [options?.signal?.aborted ? 'ORCHESTRATION_CANCELLED' : 'NET_ANOMALY'],
+      };
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onAbort);
     }
   }
 

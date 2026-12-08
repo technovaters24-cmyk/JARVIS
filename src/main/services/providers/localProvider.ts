@@ -1,6 +1,18 @@
-import type { IAIProvider, ConversationTurn, ProviderExecutionResult, StreamCallbacks } from './types';
+import type {
+  IAIProvider,
+  ConversationTurn,
+  ProviderExecutionResult,
+  StreamCallbacks,
+  ToolCompletionOptions,
+} from './types';
+import type {
+  ProviderToolDefinition,
+  ToolCompletionResult,
+  ToolTurnMessage,
+} from '../agents/toolSchema';
 import type { LocalBackendHealth, TestProviderResult } from '../../../shared/types';
 import type { ILocalInferenceBackend, LocalChatMessage } from '../localBackend/types';
+import { OpenJarvisLocalBackend } from '../localBackend/openJarvisLocalBackend';
 
 /**
  * Adapts an ILocalInferenceBackend (Ollama / OpenJarvis sidecar / OpenAI-compat loopback runtime)
@@ -122,6 +134,28 @@ export class LocalAIProvider implements IAIProvider {
       statusCode: 200,
       content: fullText.trim() || 'Directive acknowledged, Sir.',
       subsystems: ['LOCAL_INFERENCE_ENGINE', `BACKEND_${this.backend.kind.toUpperCase()}`, 'STREAM_ACTIVE'],
+    };
+  }
+
+  public async generateWithTools(
+    _apiKey: string,
+    model: string,
+    messages: ToolTurnMessage[],
+    tools: ProviderToolDefinition[],
+    options?: ToolCompletionOptions
+  ): Promise<ToolCompletionResult> {
+    if (this.backend instanceof OpenJarvisLocalBackend) {
+      return await this.backend.generateWithTools(messages, tools, {
+        model: model?.trim() || this.defaultModel,
+        timeoutMs: options?.timeoutMs,
+        signal: options?.signal,
+      });
+    }
+    return {
+      success: false,
+      content: 'Configured local backend does not support structured tool calling.',
+      toolCalls: [],
+      subsystems: ['LOCAL_TOOL_CALLING_UNSUPPORTED'],
     };
   }
 

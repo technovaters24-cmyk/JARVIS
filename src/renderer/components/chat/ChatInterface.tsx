@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { ChatMessage, CoreVisualState, StreamLifecycleState } from '@shared/types';
+import type { ChatMessage, CoreVisualState, OrchestratorStageDTO, StreamLifecycleState } from '@shared/types';
 import { Square } from 'lucide-react';
 import { ArcReactorCore } from '../core/ArcReactorCore';
 import { CoreStatusGreeting } from '../core/CoreStatusGreeting';
@@ -11,6 +11,8 @@ interface ChatInterfaceProps {
   coreState: CoreVisualState;
   streamState?: StreamLifecycleState;
   activeStreamProvider?: string;
+  orchestratorStage?: OrchestratorStageDTO;
+  stageDetail?: string;
   onCoreClick: () => void;
   onSelectAction: (command: string) => void;
   onCancelStream?: () => void;
@@ -28,6 +30,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
   coreState,
   streamState = 'IDLE',
   activeStreamProvider,
+  orchestratorStage,
+  stageDetail,
   onCoreClick,
   onSelectAction,
   onCancelStream,
@@ -158,6 +162,8 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
               <span style={{ letterSpacing: '1px' }}>
                 {streamState === 'STREAMING'
                   ? `STREAMING RESPONSE${activeStreamProvider ? ` // ${activeStreamProvider.toUpperCase()}` : ''}...`
+                  : orchestratorStage && stageDetail
+                  ? `${orchestratorStage.toUpperCase().replace(/_/g, ' ')}: ${stageDetail}`
                   : streamState === 'CONNECTING'
                   ? `CONNECTING TO ${activeStreamProvider ? activeStreamProvider.toUpperCase() : 'NEURAL UPLINK'}...`
                   : PROCESSING_STATUSES[statusIdx]}
